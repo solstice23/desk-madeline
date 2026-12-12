@@ -75,13 +75,13 @@ static class BumperChecks
         Check("the first one throws her", resting.Hits == 1);
 
         // Held against it for half a second: it is out, and does nothing.
-        for (int i = 0; i < 35; i++) { again.Pos = new PointF(0f, 0f); resting.Update(Dt, again); }
+        for (int i = 0; i < 30; i++) { again.Pos = new PointF(0f, 0f); resting.Update(Dt, again); }
         Console.WriteLine($"      after half a second against it: {resting.Hits} hit(s), ready={resting.Ready}");
         Check("it will not throw her again while it is out", resting.Hits == 1);
         Check("and it is still out at half a second", !resting.Ready);
 
         // Out of its reach for the rest of the wait, so that coming back is what fires it.
-        for (int i = 0; i < 8; i++) { again.Pos = new PointF(-100f, 0f); resting.Update(Dt, again); }
+        for (int i = 0; i < 12; i++) { again.Pos = new PointF(-100f, 0f); resting.Update(Dt, again); }
         Console.WriteLine($"      and at six tenths, with her away: ready={resting.Ready}");
         Check("back by six tenths", resting.Ready);
         Check("saying so", Heard(resting).Contains("pinballbumper_reset"));

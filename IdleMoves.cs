@@ -24,11 +24,15 @@ namespace DeskMadeline
                         // the ladder ends by jumping over the lip, which costs nothing
         DiagDashGrab,   // jump, dash up-diagonally into a face, grab: cuts the corner
                         // onto walls the vertical dash stands beside but cannot enter
-        Ultra,          // the chain: hop, down-diagonal air dash, land during the dash
-                        // for the 1.2x boost, jump on contact, again -- accelerating
-                        // bounding leaps down a long clear floor
+        Ultra,          // the chain: extended super/hyper -> down-diagonal air dash finishing
+                        // just before landing for the 1.2x Ultra boost -> normal jump (+40) ->
+                        // accelerating chained Ultras across long clear surfaces
         DashAcross,     // off a wall and across a gap too wide to kick: wall-jump away,
                         // a horizontal dash carries the rest, grab out for the far face
+        Cornerboost,    // CB: approach a top corner at speed (dash or extended super/hyper),
+                        // trigger a buffered ClimbJump right on the corner lip to retain speed
+                        // and stack +40 horizontal boost over the ledge (optionally chaining into Ultra)
+        DreamHyper,     // dash through a dream block and chain a dream jump / hyper + optional ultra on exit
     }
 
     /// <summary>One move with its parameters. A plan is a list of these.</summary>
@@ -39,7 +43,7 @@ namespace DeskMadeline
         public float X;         // the x it aims at, where the kind uses one
         public int Hold;        // jump-hold or climb frames
         public int At;          // the frame offset of the move's second action (a dash, a jump)
-        public bool Grab;       // for RunningJump: grab out after the jump
+        public bool Grab;       // for RunningJump: grab out; for Ultra: single-shot; for Cornerboost: chain Ultra
     }
 
     /// <summary>Per-move playback state; one per move, for rehearsal and performance alike.</summary>
@@ -49,9 +53,8 @@ namespace DeskMadeline
         public int MarkF;       // the frame the first one-shot fired on
         public bool Acted;      // the move's first one-shot fired
         public bool Acted2;     // the move's second one-shot fired
-        public int Side;        // wall ladder: the wall she is working now, once a
-                                // kick has crossed her to the facing one (0: m.Dir)
-        public bool Acted3;     // wall ladder: the lip climb-jump was spent
+        public int Side;        // wall ladder: active side; ultra: initial wavedash count; cb: dash frame
+        public bool Acted3;     // wall ladder: lip climb-jump spent; cb: chained ultra fired
     }
 
     /// <summary>
@@ -241,21 +244,229 @@ namespace DeskMadeline
                     // The single-shot variant (grab): one boosted landing, then brake
                     // and stay -- the drop flourish, not the cross-country chain.
                     if (m.Grab && p.WavedashCount > run.Side) break;
+                    // Optional stop target X: quit launching new Ultras near the goal so
+                    // she lands cleanly instead of sailing off the monitor.
+                    bool nearGoal = m.X != 0f &&
+                        (m.Dir > 0 ? p.Pos.X >= m.X - 85f : p.Pos.X <= m.X + 85f);
                     input.MoveX = m.Dir;
+
+                    // Phase 0 (grounded start without speed): launch with an Extended Super
+                    // (horizontal dash on ground, jump at frame 8 once DashRefillCooldown
+                    // refills Dashes to 1 while still in StDash) so she rises ~28px at 260px/s
+                    // with a full dash ready for the first true Ultra!
+                    if (!run.Acted)
+                    {
+                        if (p.onGround)
+                        {
+                            if (!run.Acted2 && Math.Abs(p.Speed.X) < 220f && p.Dashes > 0)
+                            {
+                                p.BufferDash();
+                                run.Acted2 = true;
+                                run.MarkF = f;
+                                input.AimX = m.Dir;
+                            }
+                            else if (run.Acted2)
+                            {
+                                input.AimX = m.Dir;
+                                if (f - run.MarkF >= 8)
+                                {
+                                    p.BufferJump();
+                                    run.Acted = true;
+                                    run.MarkF = f;
+                                    input.JumpHeld = true;
+                                }
+                            }
+                            else
+                            {
+                                // Already carrying speed (e.g. post-hyper/CB) or no dash yet: full hop.
+                                p.BufferJump();
+                                run.Acted = true;
+                                run.MarkF = f;
+                                input.JumpHeld = true;
+                            }
+                        }
+                        else
+                        {
+                            // Started airborne (e.g. dropping off a ledge): go straight into Ultra air phase.
+                            run.Acted = true;
+                            run.MarkF = f - 10;
+                        }
+                        break;
+                    }
+
+                    // Active Ultra chain:
                     bool dashing = p.HasDashBuffer || p.State == Player.StDash;
                     if (dashing)
                     {
-                        // Down-diagonal, held through the dash: landing mid-dash is
-                        // what earns the boost.
+                        // Aim down-diagonal only while the dash is active; release MoveY as soon
+                        // as StDash ends so she lands standing and gets full Jump() (+40) with zero
+                        // duck friction instead of overwriting speed via SuperJump().
                         input.AimX = m.Dir;
                         input.AimY = 1;
                         input.MoveY = 1;
                     }
-                    if (p.onGround && f - run.MarkF > 5)
-                    { p.BufferJump(); run.MarkF = f; run.Acted = true; }
-                    if (run.Acted && f - run.MarkF <= 4) input.JumpHeld = true;
-                    if (!p.onGround && p.Dashes > 0 && p.Speed.Y > -30f && run.Acted)
+                    else if (p.onGround && !nearGoal && f - run.MarkF > 6)
+                    {
+                        // Landed in StNormal right after the down-diag dash triggered OnCollideV's
+                        // 1.2x Ultra boost: Jump() adds +40px/s AND gives full 28px jump height
+                        // for the next chained Ultra!
+                        p.BufferJump();
+                        run.MarkF = f;
+                        input.JumpHeld = true;
+                    }
+                    else if (!p.onGround)
+                    {
+                        if (f - run.MarkF <= 12) input.JumpHeld = true;
+                        // Trigger the down-diagonal dash near apex (~10-12 frames into the full jump,
+                        // or immediately when dropping from height) so the 9-frame StDash ends just
+                        // above the ground and OnCollideV fires in StNormal with 1.2x speed stacking!
+                        bool atApex = (f - run.MarkF >= 10) || p.Speed.Y >= -18f;
+                        if (!nearGoal && p.Dashes > 0 && p.State == Player.StNormal && atApex)
+                        {
+                            p.BufferDash();
+                            input.AimX = m.Dir;
+                            input.AimY = 1;
+                            input.MoveY = 1;
+                        }
+                    }
+                    break;
+                }
+
+                case MoveKind.Cornerboost:
+                {
+                    input.MoveX = m.Dir;
+                    if (!run.Acted2)
+                    {
+                        // Approach phase: keep GrabHeld FALSE until the exact corner frame so
+                        // EnterClimb() never zeroes horizontal speed.
+                        if (m.At == 1)
+                        {
+                            // Style 1: Extended Super/Hyper into the corner (preserves Dashes == 1!).
+                            if (f == 0 && p.onGround)
+                            {
+                                p.BufferDash(crouchDash: m.Hold <= 8);
+                                input.AimX = m.Dir;
+                            }
+                            if (f < 9) input.AimX = m.Dir;
+                            if (!run.Acted && f >= 8 && p.onGround)
+                            {
+                                p.BufferJump();
+                                run.Acted = true;
+                                run.MarkF = f;
+                            }
+                            if (run.Acted && f <= run.MarkF + Math.Max(6, m.Hold))
+                                input.JumpHeld = true;
+                        }
+                        else if (m.At == 0)
+                        {
+                            // Style 0: a full jump, then an up-diagonal dash on frame Hold, so
+                            // she meets the face still rising -- with Speed.Y >= 0 the grab
+                            // would enter a climb first, and EnterClimb drops the retained
+                            // speed -- and late in the dash or just after it: retention only
+                            // lasts ~4 frames, and only StNormal climb-jumps. Reaches corners
+                            // well above a super's arc; the planner picks Hold by rehearsal.
+                            if (f == 0 && p.onGround)
+                            {
+                                p.BufferJump();
+                                run.MarkF = f;
+                            }
+                            if (!run.Acted && f - run.MarkF <= 14) input.JumpHeld = true;
+                            if (!run.Acted && !p.onGround && p.Dashes > 0 && f >= m.Hold)
+                            {
+                                p.BufferDash();
+                                run.Acted = true;
+                                run.Side = f;
+                            }
+                            if (run.Acted && (p.State == Player.StDash || p.HasDashBuffer))
+                            {
+                                input.AimX = m.Dir;
+                                input.AimY = -1;
+                                input.MoveY = -1;
+                            }
+                        }
+                        else
+                        {
+                            // Style 2: Already airborne/fast mid-combo; ready for immediate CB.
+                            run.Acted = true;
+                        }
+
+                        // The Cornerboost trigger: a climb jump (grab + jump at a wall she
+                        // faces) the frame the lip is in reach. The jump is consumed this
+                        // very update, so the grab never lingers long enough to enter a climb.
+                        if (run.Acted && p.State == Player.StNormal && p.Stamina > 0f &&
+                            p.Speed.Y < 0f && CornerInReach(p, m.Dir, m.X))
+                        {
+                            input.GrabHeld = true;
+                            p.BufferJump();
+                            run.Acted2 = true;
+                            run.MarkF = f;
+                        }
+                    }
+                    else
+                    {
+                        // Post-Cornerboost flight: hands off the wall so she flies cleanly over
+                        // the top with her retained +40 boosted momentum.
+                        if (f <= run.MarkF + 10) input.JumpHeld = true;
+                        // Optional CB -> Ultra follow-up (m.Grab == true) when she still has a dash!
+                        if (m.Grab && !run.Acted3 && !p.onGround && p.Dashes > 0 &&
+                            p.State == Player.StNormal && f >= run.MarkF + 7 &&
+                            p.Pos.Y < m.X - 4f && p.Speed.Y >= -30f)
+                        {
+                            p.BufferDash();
+                            run.Acted3 = true;
+                            input.AimX = m.Dir;
+                            input.AimY = 1;
+                            input.MoveY = 1;
+                        }
+                        else if (run.Acted3 && (p.State == Player.StDash || p.HasDashBuffer))
+                        {
+                            input.AimX = m.Dir;
+                            input.AimY = 1;
+                            input.MoveY = 1;
+                        }
+                    }
+                    break;
+                }
+
+                case MoveKind.DreamHyper:
+                {
+                    input.MoveX = m.Dir;
+                    if (f == 0)
+                    {
                         p.BufferDash();
+                        input.AimX = m.Dir;
+                    }
+                    if (f < 4) input.AimX = m.Dir;
+                    if (p.State == Player.StDreamDash) run.Acted = true;
+                    // On horizontal exit from the Dream Block, DreamDashEnd refills her dash
+                    // and grants coyote time (jumpGraceTimer): fire a Dream Jump (+40 = 280px/s)
+                    // and chain a down-diagonal Ultra dash if m.Grab is set!
+                    if (run.Acted && !run.Acted2 && p.State != Player.StDreamDash)
+                    {
+                        p.BufferJump();
+                        run.Acted2 = true;
+                        run.MarkF = f;
+                        input.JumpHeld = true;
+                    }
+                    else if (run.Acted2)
+                    {
+                        if (f <= run.MarkF + 10) input.JumpHeld = true;
+                        if (m.Grab && !run.Acted3 && !p.onGround && p.Dashes > 0 &&
+                            p.State == Player.StNormal && f >= run.MarkF + 9 && p.Speed.Y >= -25f)
+                        {
+                            p.BufferDash();
+                            run.Acted3 = true;
+                            input.AimX = m.Dir;
+                            input.AimY = 1;
+                            input.MoveY = 1;
+                        }
+                        else if (run.Acted3 && (p.State == Player.StDash || p.HasDashBuffer))
+                        {
+                            input.AimX = m.Dir;
+                            input.AimY = 1;
+                            input.MoveY = 1;
+                        }
+                    }
                     break;
                 }
 
@@ -386,9 +597,23 @@ namespace DeskMadeline
                     return (run.Acted2 && p.State == Player.StClimb && f > m.At) ||
                         (f > 20 && p.onGround) || f >= 90;
                 case MoveKind.Ultra:
-                    // The chain ends when the speed does, or at the two-second cap.
-                    return f >= 120 ||
-                        (run.Acted && f > 40 && p.onGround && Math.Abs(p.Speed.X) < 60f);
+                {
+                    int cap = m.Hold > 0 ? m.Hold : 150;
+                    bool nearGoal = m.X != 0f &&
+                        (m.Dir > 0 ? p.Pos.X >= m.X - 60f : p.Pos.X <= m.X + 60f);
+                    // The chain ends when reaching the goal, when the speed dies, or at the cap.
+                    return f >= cap ||
+                        (m.Grab && p.WavedashCount > run.Side && p.onGround) ||
+                        (nearGoal && p.onGround && f > 12) ||
+                        (run.Acted && f > 45 && p.onGround && Math.Abs(p.Speed.X) < 60f);
+                }
+                case MoveKind.Cornerboost:
+                    return (run.Acted2 && f > run.MarkF + 10 && p.onGround) ||
+                        (run.Acted2 && f > run.MarkF + 50) ||
+                        (!run.Acted2 && f >= 55);
+                case MoveKind.DreamHyper:
+                    return (run.Acted2 && f > run.MarkF + 10 && p.onGround) ||
+                        (!run.Acted && f >= 20) || f >= 110;
                 case MoveKind.DropOff:
                     return (run.Acted && p.onGround) || f >= 150;
                 case MoveKind.Settle:
@@ -480,6 +705,55 @@ namespace DeskMadeline
                 return true;
             }
             return false;
+        }
+
+        /// <summary>
+        /// The cornerboost frame: a face on that side within WallJumpCheck's 3px reach
+        /// whose top lip sits in the lower part of her hitbox, so a climb jump now rises
+        /// her past the lip inside the wall-speed retention window, and nothing continues
+        /// above the lip. When <paramref name="topY"/> is given the lip must be that
+        /// corner, not some other ledge met on the way.
+        /// </summary>
+        internal static bool CornerInReach(Player p, int dir, float topY)
+        {
+            if (dir == 0) return false;
+            float near = p.Pos.X + dir * Player.HitHalfWidth;
+            float far = near + dir * 3f;
+            float l = Math.Min(near, far), r = Math.Max(near, far);
+            foreach (Solid s in p.Solids)
+            {
+                if (s.Dream || s.R <= l || s.L >= r) continue;
+                // The lip within the bottom 7px of an 11px body: the retention window
+                // (~4 frames at the climb jump's 105px/s) carries her that far up.
+                if (s.T < p.Pos.Y - 7f || s.T >= p.Pos.Y - .25f) continue;
+                if (topY != 0f && Math.Abs(s.T - topY) > 12f) continue;
+                bool capped = false;
+                foreach (Solid o in p.Solids)
+                {
+                    if (o.R <= l || o.L >= r) continue;
+                    if (o.L == s.L && o.T == s.T && o.R == s.R && o.B == s.B) continue;
+                    if (o.B > s.T - 12f && o.T < s.T) { capped = true; break; }
+                }
+                if (!capped) return true;
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// How far ahead the face of the corner at <paramref name="topY"/> stands from her
+        /// leading edge; infinity when there is none ahead.
+        /// </summary>
+        internal static float FaceDistance(Player p, int dir, float topY)
+        {
+            float edge = p.Pos.X + dir * Player.HitHalfWidth;
+            float best = float.PositiveInfinity;
+            foreach (Solid s in p.Solids)
+            {
+                if (s.Dream || Math.Abs(s.T - topY) > 3f) continue;
+                float d = dir > 0 ? s.L - edge : edge - s.R;
+                if (d >= -.5f && d < best) best = d;
+            }
+            return best;
         }
 
         /// <summary>A wall within reach on that side at her body height.</summary>

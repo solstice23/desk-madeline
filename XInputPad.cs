@@ -41,19 +41,22 @@ namespace DeskMadeline
     internal readonly struct PadState
     {
         public readonly bool Connected;
+        public readonly uint ConnectedMask;
+        public readonly float LeftX, LeftY;
         readonly ushort buttons;
         readonly float leftTrigger, rightTrigger;
-        readonly float leftX, leftY, rightX, rightY;
+        readonly float rightX, rightY;
 
         public PadState(bool connected, ushort buttons, float leftTrigger, float rightTrigger,
-            float leftX, float leftY, float rightX, float rightY)
+            float leftX, float leftY, float rightX, float rightY, uint connectedMask = 0)
         {
             Connected = connected;
+            ConnectedMask = connectedMask != 0 ? connectedMask : (connected ? 1u : 0u);
             this.buttons = buttons;
             this.leftTrigger = leftTrigger;
             this.rightTrigger = rightTrigger;
-            this.leftX = leftX;
-            this.leftY = leftY;
+            LeftX = leftX;
+            LeftY = leftY;
             this.rightX = rightX;
             this.rightY = rightY;
         }
@@ -85,10 +88,10 @@ namespace DeskMadeline
                 case PadButton.DPadRight: return Mask(XInputPad.GamepadDPadRight);
                 case PadButton.LeftTrigger: return leftTrigger >= threshold;
                 case PadButton.RightTrigger: return rightTrigger >= threshold;
-                case PadButton.LeftThumbstickUp: return leftY >= threshold;
-                case PadButton.LeftThumbstickDown: return leftY <= -threshold;
-                case PadButton.LeftThumbstickLeft: return leftX <= -threshold;
-                case PadButton.LeftThumbstickRight: return leftX >= threshold;
+                case PadButton.LeftThumbstickUp: return LeftY >= threshold;
+                case PadButton.LeftThumbstickDown: return LeftY <= -threshold;
+                case PadButton.LeftThumbstickLeft: return LeftX <= -threshold;
+                case PadButton.LeftThumbstickRight: return LeftX >= threshold;
                 case PadButton.RightThumbstickUp: return rightY >= threshold;
                 case PadButton.RightThumbstickDown: return rightY <= -threshold;
                 case PadButton.RightThumbstickLeft: return rightX <= -threshold;
@@ -149,11 +152,24 @@ namespace DeskMadeline
             public XINPUT_GAMEPAD Gamepad;
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        struct XINPUT_VIBRATION
+        {
+            public ushort wLeftMotorSpeed;
+            public ushort wRightMotorSpeed;
+        }
+
         [DllImport("xinput1_4.dll", EntryPoint = "XInputGetState")]
         static extern uint XInputGetState14(uint dwUserIndex, out XINPUT_STATE pState);
 
         [DllImport("xinput9_1_0.dll", EntryPoint = "XInputGetState")]
         static extern uint XInputGetState910(uint dwUserIndex, out XINPUT_STATE pState);
+
+        [DllImport("xinput1_4.dll", EntryPoint = "XInputSetState")]
+        static extern uint XInputSetState14(uint dwUserIndex, ref XINPUT_VIBRATION pVibration);
+
+        [DllImport("xinput9_1_0.dll", EntryPoint = "XInputSetState")]
+        static extern uint XInputSetState910(uint dwUserIndex, ref XINPUT_VIBRATION pVibration);
 
         static readonly object sync = new object();
         static readonly bool[] slotConnected = new bool[SlotCount];
@@ -179,6 +195,33 @@ namespace DeskMadeline
             return 1u;
         }
 
+        static void SetSlotVibration(uint slot, ref XINPUT_VIBRATION vibration)
+        {
+            if (unavailable) return;
+            if (!triedLegacy)
+            {
+                try { XInputSetState14(slot, ref vibration); return; }
+                catch (DllNotFoundException) { triedLegacy = true; }
+                catch (EntryPointNotFoundException) { triedLegacy = true; }
+            }
+            try { XInputSetState910(slot, ref vibration); }
+            catch (DllNotFoundException) { unavailable = true; }
+            catch (EntryPointNotFoundException) { unavailable = true; }
+        }
+
+        /// <summary>Set controller motor vibration (0..1) on all currently connected XInput slots.</summary>
+        public static void SetVibration(float strength)
+        {
+            lock (sync)
+            {
+                if (unavailable) return;
+                ushort motor = (ushort)Math.Round(Math.Clamp(strength, 0f, 1f) * 65535f);
+                var vibration = new XINPUT_VIBRATION { wLeftMotorSpeed = motor, wRightMotorSpeed = motor };
+                for (uint slot = 0; slot < SlotCount; slot++)
+                    if (slotConnected[slot]) SetSlotVibration(slot, ref vibration);
+            }
+        }
+
         /// <summary>Reads every attached controller and merges them into one state.</summary>
         public static PadState Poll()
         {
@@ -189,6 +232,7 @@ namespace DeskMadeline
                 if (rescan) lastRescanTick = now;
 
                 bool connected = false;
+                uint connectedMask = 0;
                 ushort buttons = 0;
                 float leftTrigger = 0f, rightTrigger = 0f;
                 float leftX = 0f, leftY = 0f, rightX = 0f, rightY = 0f;
@@ -203,6 +247,7 @@ namespace DeskMadeline
                     }
                     slotConnected[slot] = true;
                     connected = true;
+                    connectedMask |= 1u << (int)slot;
                     buttons |= state.Gamepad.wButtons;
                     leftTrigger = Math.Max(leftTrigger, state.Gamepad.bLeftTrigger / 255f);
                     rightTrigger = Math.Max(rightTrigger, state.Gamepad.bRightTrigger / 255f);
@@ -213,7 +258,7 @@ namespace DeskMadeline
                 }
 
                 return new PadState(connected, buttons, leftTrigger, rightTrigger,
-                    leftX, leftY, rightX, rightY);
+                    leftX, leftY, rightX, rightY, connectedMask);
             }
         }
 

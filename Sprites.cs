@@ -185,8 +185,30 @@ namespace DeskMadeline
                 {
                     ("characters/player/", ""),
                     ("objects/glider/", "glider/"),
+                    ("objects/refill/", "refill/"),
+                    ("objects/refillTwo/", "refillTwo/"),
+                    ("objects/zipmover/", "zipmover/"),
+                    ("objects/spring/", "spring/"),
+                    ("objects/clouds/", "clouds/"),
+                    ("objects/flyFeather/", "flyFeather/"),
+                    ("objects/booster/", "booster/"),
+                    ("objects/moveBlock/", "moveBlock/"),
+                    ("danger/dustcreature/", "dustcreature/"),
                     ("objects/bumper/", "bumper/"),
                     ("objects/puffer/", "puffer/"),
+                    ("objects/crumbleBlock/", "crumbleBlock/"),
+                    ("objects/dreamblock/", "dreamblock/"),
+                    ("objects/crushblock/", "crushblock/"),
+                    ("objects/swapblock/", "swapblock/"),
+                    ("objects/touchswitch/", "touchswitch/"),
+                    ("objects/switchgate/", "switchgate/"),
+                    ("objects/cassetteblock/", "cassetteblock/"),
+                    ("objects/bumpblocknew/", "bumpblocknew/"),
+                    ("objects/coreFlipSwitch/", "coreFlipSwitch/"),
+                    ("collectables/heartGem/0/", "heartgem/"),
+                    ("collectables/heartGem/white", "heartgem/white"),
+                    ("collectables/heartGem/orb", "heartgem/orb"),
+                    ("collectables/strawberry/", "strawberry/"),
                     ("characters/monsters/", "seeker/"),
                     ("characters/theoCrystal/", "theoCrystal/"),
                     ("pico8/", "pico8/"),
@@ -194,9 +216,11 @@ namespace DeskMadeline
                     // particles/smoke0 is the id smoke0, effects/slash/00 is slash00.
                     ("particles/", ""),
                     ("effects/", ""),
-                    // One sprite rather than a folder: the rest of util/ is whole-screen
-                    // textures. The empty remainder makes its id the prefix alone.
+                    // Import only the util/ textures we need. The empty remainder
+                    // makes their ids the prefixes alone.
                     ("util/glove", "glove"),
+                    ("util/particle", "refillParticle"),
+                    ("util/bloomgradient", "refillBloom"),
                 };
 
                 // Which entry each id comes from. A skin's folder names the same frames as
@@ -277,6 +301,7 @@ namespace DeskMadeline
                     loaded++;
                 }
                 LoadedFromCeleste = loaded;
+                LoadHeartPresentation(atlases);
                 PetWindow.Log($"sprites: {loaded} read from the Celeste atlases at {atlases}");
             }
             catch (Exception ex)
@@ -285,11 +310,40 @@ namespace DeskMadeline
             }
         }
 
+        static void LoadHeartPresentation(string atlases)
+        {
+            try
+            {
+                const string prefix = "collectables/heartgem/0/spin";
+                string guiMeta = Path.Combine(atlases, "Gui.meta");
+                if (File.Exists(guiMeta))
+                {
+                    var entries = CelesteAtlas.ReadMeta(guiMeta, out var pages);
+                    foreach (var group in entries.Where(pair => pair.Key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                        .GroupBy(pair => pair.Value.Page))
+                    {
+                        string pagePath = Path.Combine(atlases, pages[group.Key] + ".data");
+                        if (!File.Exists(pagePath)) continue;
+                        using Bitmap sheet = CelesteAtlas.DecodePage(pagePath);
+                        foreach (var pair in group)
+                            Store("heartpoem/" + pair.Key.Substring(prefix.Length), CelesteAtlas.Extract(sheet, pair.Value));
+                    }
+                }
+                string snow = Path.Combine(atlases, "Overworld", "snow.data");
+                if (File.Exists(snow)) Store("heartpoem/snow", CelesteAtlas.DecodePage(snow));
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            {
+                PetWindow.Log("Celeste heart presentation atlas: " + ex.Message);
+            }
+        }
+
         /// <summary>The game's folders the player's sprite bank entries draw their frames from.</summary>
         static readonly string[] PlayerAtlasFolders =
         {
             "characters/player/", "characters/player_badeline/",
             "characters/player_no_backpack/", "characters/player_playback/",
+            "characters/badeline/",
         };
 
         // Textures by atlas path, as Monocle's Atlas holds them, with the mirrored copies the

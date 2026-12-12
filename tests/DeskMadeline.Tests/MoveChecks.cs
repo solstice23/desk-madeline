@@ -106,6 +106,50 @@ static class MoveChecks
             + $" ({ultraEnd.X + 500f:F0}px) in {ultraFrames} frames");
         Check("boosted landings chain into real distance",
             ultraRan && ultraEnd.X + 500f > 240f);
+        var chainGhost = OnFloor(-500f).CloneForSim();
+        var chainMove = IdleMoves.Of(MoveKind.Ultra, dir: 1);
+        var chainRun = new MoveRun();
+        float chainPeakSpd = 0f;
+        for (int f = 0; f < 220; f++)
+        {
+            var inp = IdleMoves.Frame(chainGhost, chainMove, ref chainRun);
+            chainGhost.Update(Dt, inp);
+            chainPeakSpd = Math.Max(chainPeakSpd, Math.Abs(chainGhost.Speed.X));
+            if (IdleMoves.Done(chainGhost, chainMove, chainRun)) break;
+        }
+        Console.WriteLine($"      ultra chain: {chainGhost.WavedashCount} boosted landings, peak {chainPeakSpd:F0}px/s");
+        Check("ultra chains multiple boosted landings above super speed",
+            chainGhost.WavedashCount >= 2 && chainPeakSpd > 260f);
+
+        Console.WriteLine();
+        Console.WriteLine("  Cornerboost");
+        var cbBlock = new Solid { Id = new IntPtr(9), L = 60f, T = -24f, R = 300f, B = 40f };
+        var cbGhost = OnFloor(60f - 4f - 76f, cbBlock).CloneForSim();
+        var cbMove = IdleMoves.Of(MoveKind.Cornerboost, dir: 1, x: -24f, at: 1, hold: 12);
+        var cbRun = new MoveRun();
+        float cbPeakOverLip = 0f;
+        for (int f = 0; f < 200; f++)
+        {
+            var inp = IdleMoves.Frame(cbGhost, cbMove, ref cbRun);
+            cbGhost.Update(Dt, inp);
+            if (cbRun.Acted2 && cbGhost.Pos.Y <= -25f)
+                cbPeakOverLip = Math.Max(cbPeakOverLip, Math.Abs(cbGhost.Speed.X));
+            if (IdleMoves.Done(cbGhost, cbMove, cbRun)) break;
+        }
+        Console.WriteLine($"      cb over 24px lip: end {cbGhost.Pos.X:F0},{cbGhost.Pos.Y:F0}, peak over lip {cbPeakOverLip:F0}px/s");
+        Check("cornerboost retains speed over the lip and lands on top",
+            cbRun.Acted2 && cbPeakOverLip >= 220f && cbGhost.onGround && Math.Abs(cbGhost.Pos.Y + 24f) < 1f);
+
+        Console.WriteLine();
+        Console.WriteLine("  Dream hyper");
+        var dhBlock = new Solid { Id = new IntPtr(9), L = 60f, T = -60f, R = 160f, B = 40f, Dream = true };
+        var dhPlayer = OnFloor(20f, dhBlock);
+        bool dhOk = IdleMoves.Rehearse(dhPlayer,
+            Plan(IdleMoves.Of(MoveKind.DreamHyper, dir: 1)),
+            p => !p.IsDead && p.onGround && p.Pos.X > 200f, 200,
+            out PointF dhEnd, out _, out int dhFrames);
+        Console.WriteLine($"      dream hyper: ok={dhOk} end {dhEnd.X:F0},{dhEnd.Y:F0} ({dhFrames}f)");
+        Check("dream hyper dashes through the block and jumps cleanly on exit", dhOk);
 
         Console.WriteLine();
         Console.WriteLine("  Diagonal dash grab");

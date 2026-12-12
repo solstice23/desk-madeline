@@ -51,13 +51,14 @@ namespace DeskMadeline
                 {
                     float span = Math.Abs(step.X - p.Pos.X);
                     int dir = step.X > p.Pos.X ? 1 : -1;
-                    if (flair && span > 260f)
+                    if (flair && span > 220f)
                         // Ultra terrain: a long clear run from a standing start. The
                         // rehearsal is the corridor check -- a ghost that bonks anything
-                        // simply fails the audition.
+                        // simply fails the audition. The chain stops launching near the
+                        // step's end so she lands on her mark instead of sailing past it.
                         candidates.Add(new List<Move>
                         {
-                            IdleMoves.Of(MoveKind.Ultra, dir: dir),
+                            IdleMoves.Of(MoveKind.Ultra, dir: dir, x: step.X),
                             IdleMoves.Of(MoveKind.WalkTo, x: step.X),
                         });
                     if (flair && span > 180f)
@@ -90,8 +91,17 @@ namespace DeskMadeline
                     // dash down the diagonal, and land boosted on the top below -- the
                     // ultra, in its natural habitat. The plain walk-off always auditions.
                     if (flair)
+                    {
                         candidates.Add(new List<Move>
                         { IdleMoves.Of(MoveKind.Ultra, dir: dir, grab: true) });
+                        // And where the top below runs on, the boosted landing jumps
+                        // straight into the next ultra: the chain, brought to a stop.
+                        candidates.Add(new List<Move>
+                        {
+                            IdleMoves.Of(MoveKind.Ultra, dir: dir, hold: 110),
+                            IdleMoves.Of(MoveKind.Settle),
+                        });
+                    }
                     candidates.Add(new List<Move> { IdleMoves.Of(MoveKind.DropOff, dir: dir) });
                     break;
                 }
@@ -117,6 +127,36 @@ namespace DeskMadeline
                             IdleMoves.Of(MoveKind.Wallbounce, dir: side, at: 15),
                             IdleMoves.Of(MoveKind.ClimbOverLip, dir: side),
                         });
+                    // The cornerboost: a low face taken at full speed. An extended super
+                    // from a run-up meets the face still rising with the lip just under
+                    // her feet, and the climb jump there keeps the retained dash speed
+                    // over the top. The run-up scales with the lip's height -- the
+                    // super's arc measured on the ghost: about 2.6px back per px up --
+                    // and the higher lips take the jump + up-diagonal dash instead.
+                    if (dashOk && height >= 6f && height <= 34f)
+                    {
+                        float runUp = 2.6f * height + 14f;
+                        foreach (float off in new[] { 0f, -4f, 4f })
+                            candidates.Add(new List<Move>
+                            {
+                                IdleMoves.Of(MoveKind.WalkTo, x: face - side * (Player.HitHalfWidth + runUp + off)),
+                                IdleMoves.Of(MoveKind.Settle),
+                                IdleMoves.Of(MoveKind.Cornerboost, dir: side, x: seg.Y, at: 1, hold: 12),
+                                IdleMoves.Of(MoveKind.Settle),
+                            });
+                    }
+                    else if (dashOk && flair && height > 34f && height <= 52f)
+                    {
+                        foreach (float runUp in new[] { 32f, 36f, 40f })
+                            foreach (int dashAt in new[] { 2, 8 })
+                                candidates.Add(new List<Move>
+                                {
+                                    IdleMoves.Of(MoveKind.WalkTo, x: face - side * (Player.HitHalfWidth + runUp)),
+                                    IdleMoves.Of(MoveKind.Settle),
+                                    IdleMoves.Of(MoveKind.Cornerboost, dir: side, x: seg.Y, at: 0, hold: dashAt),
+                                    IdleMoves.Of(MoveKind.Settle),
+                                });
+                    }
                     if (height <= 120f)
                         candidates.Add(new List<Move>
                         {
@@ -275,7 +315,32 @@ namespace DeskMadeline
                 return null;
             }
             LastRefusal = null;
+            // A flair roll means she is showing off: when any tech plan survived, it
+            // usually takes the stage over the plain ones.
+            if (flair && rng.NextDouble() < .7)
+            {
+                var flashy = survivors.FindAll(IsFlashy);
+                if (flashy.Count > 0) return flashy[rng.Next(flashy.Count)];
+            }
             return survivors[rng.Next(survivors.Count)];
+        }
+
+        /// <summary>Whether a plan performs real tech rather than walking and climbing.</summary>
+        internal static bool IsFlashy(List<Move> plan)
+        {
+            foreach (Move m in plan)
+                switch (m.Kind)
+                {
+                    case MoveKind.Ultra:
+                    case MoveKind.Cornerboost:
+                    case MoveKind.Super:
+                    case MoveKind.Hyper:
+                    case MoveKind.Wavedash:
+                    case MoveKind.Wallbounce:
+                    case MoveKind.DreamHyper:
+                        return true;
+                }
+            return false;
         }
 
         /// <summary>Alternating kicks up a chimney, ending over the target's lip.</summary>

@@ -61,17 +61,6 @@ namespace DeskMadeline
         volatile bool running;
         int pendingScale = -1;
         volatile string pendingSkinId;
-        int pendingGliderSpawns;
-        int pendingTheoSpawns;
-        int pendingSeekerSpawns;
-        int pendingBumperSpawns;
-        int pendingPufferSpawns;
-        int pendingRemoveAllEntities;
-        readonly Queue<Glider> pendingGliderRemovals = new Queue<Glider>();
-        readonly Queue<TheoCrystal> pendingTheoRemovals = new Queue<TheoCrystal>();
-        readonly Queue<Seeker> pendingSeekerRemovals = new Queue<Seeker>();
-        readonly Queue<Bumper> pendingBumperRemovals = new Queue<Bumper>();
-        readonly Queue<Puffer> pendingPufferRemovals = new Queue<Puffer>();
         bool introWakeUp = true;   // On startup play the wake-up animation (wakeUp 00-14), then switch to idle
 
         // Rendering
@@ -111,9 +100,6 @@ namespace DeskMadeline
 
         // Dragging
         volatile bool dragging;
-        Point dragGrabOffset;      // physical pixels: grab point relative to feet
-        PointF cursorVel;          // physical pixels / second
-        Point lastCursor;
         /// <summary>
         /// How opaque an input-only window is: one 255th, the least Windows will still send a
         /// click to. These windows exist to be clicked and dragged and are never meant to be
@@ -130,18 +116,12 @@ namespace DeskMadeline
 
         // Particles / effects
         readonly ParticleSystem particles = new ParticleSystem();
-        readonly ParticleSystem seekerParticles = new ParticleSystem();
-        PType bumperLaunch, bumperAmbience;
         PType kevinActivate, kevinCrushing, kevinImpact;
-        readonly Random bumperSparkle = new Random();
-        readonly Random pufferSparkle = new Random();
-        readonly Dictionary<int, Bitmap> seekerParticleBitmaps = new Dictionary<int, Bitmap>();
         Bitmap gliderDebugStamp, theoDebugStamp;
         readonly Bitmap[] seekerDebugStamps = new Bitmap[3];
         readonly List<WaveRing> waveRings = new List<WaveRing>();
         readonly Random effectRng = new Random();
         PType dust, dashBlue, dashRed, dashBadeline, elytraDeploy;
-        PType seekerAttack, seekerHitWall, seekerStomp, seekerRegen, theoImpact;
         bool ParticlesEnabled = true;    // particle effects toggle (on by default; tray menu can disable)
         float skidDustTimer;
         int observedPushDustCount;
@@ -195,48 +175,7 @@ namespace DeskMadeline
         RectangleF confinedMonitor;             // that monitor in game pixels, while it applies
         readonly List<RectangleF> monitorGameBounds = new List<RectangleF>();
         readonly Bitmap[] picoDigits = new Bitmap[10];
-        readonly List<Glider> gliders = new List<Glider>();
-        readonly List<IPetHoldable> holdables = new List<IPetHoldable>();
-        readonly object gliderWindowLock = new object();
-        readonly Dictionary<Glider, JellyInputWindow> gliderWindows = new Dictionary<Glider, JellyInputWindow>();
-        readonly Dictionary<Glider, GliderStampCache> gliderStampCache = new Dictionary<Glider, GliderStampCache>();
-        readonly List<TheoCrystal> theos = new List<TheoCrystal>();
-        readonly object theoWindowLock = new object();
-        readonly Dictionary<TheoCrystal, TheoInputWindow> theoWindows = new Dictionary<TheoCrystal, TheoInputWindow>();
-        readonly List<Seeker> seekers = new List<Seeker>();
-        readonly object seekerWindowLock = new object();
-        readonly Dictionary<Seeker, SeekerInputWindow> seekerWindows = new Dictionary<Seeker, SeekerInputWindow>();
-        readonly Dictionary<Seeker, GliderStampCache> seekerStampCache = new Dictionary<Seeker, GliderStampCache>();
-        readonly List<Bumper> bumpers = new List<Bumper>();
-        readonly object bumperWindowLock = new object();
-        readonly Dictionary<Bumper, BumperInputWindow> bumperWindows = new Dictionary<Bumper, BumperInputWindow>();
-        readonly Dictionary<Bumper, GliderStampCache> bumperStampCache = new Dictionary<Bumper, GliderStampCache>();
-        readonly List<Puffer> puffers = new List<Puffer>();
-        readonly object pufferWindowLock = new object();
-        readonly Dictionary<Puffer, PufferInputWindow> pufferWindows = new Dictionary<Puffer, PufferInputWindow>();
-        readonly Dictionary<Puffer, GliderStampCache> pufferStampCache = new Dictionary<Puffer, GliderStampCache>();
-        Glider draggedGlider;
-        PointF gliderDragOffset, gliderCursorVelocity;
-        Point lastGliderCursor;
-        TheoCrystal draggedTheo;
-        PointF theoDragOffset, theoCursorVelocity;
-        Point lastTheoCursor;
-        Seeker draggedSeeker;
-        PointF seekerDragOffset, seekerCursorVelocity;
-        Point lastSeekerCursor;
-        // A bumper is put somewhere rather than thrown, so the drag keeps no speed for it.
-        Bumper draggedBumper;
-        PointF bumperDragOffset;
-        Puffer draggedPuffer;
-        PointF pufferDragOffset;
-        bool seekerRespawnDormant, observedPlayerRespawning;
-
-        sealed class GliderStampCache
-        {
-            public string FrameId;
-            public int Rotation, ScaleX, ScaleY;
-            public Bitmap Bitmap;
-        }
+        bool observedPlayerRespawning;
 
         struct WaveRing
         {
@@ -268,6 +207,8 @@ namespace DeskMadeline
             // back, and any other window is just a wall.
             player.OnDashCollide = (id, direction) =>
             {
+                if (desktopItems != null && desktopItems.HasDashSolid(id))
+                    return desktopItems.OnSolidDash(id, direction);
                 if (moonMode)
                 {
                     moonWindows.Dashed(id, direction);
@@ -312,7 +253,7 @@ namespace DeskMadeline
             foreach (string key in settings.FlyoutOpen.Split(',', StringSplitOptions.RemoveEmptyEntries))
                 flyoutOpen.Add(key.Trim());
             player.NormalSurfaceSoundIndex = settings.SurfaceSoundIndex;
-            player.Holdables = holdables;
+            player.Holdables = new List<IPetHoldable>();
             Loc.SetLanguage(Loc.DetectDefault(settings.Language));
             // Both the sounds below and the sprites further down are read out of Celeste, so
             // where it is has to be settled before either of them looks.
@@ -436,31 +377,6 @@ namespace DeskMadeline
                 ScaleOut = true,
                 FadeOut = false
             };
-            seekerAttack = new PType
-            {
-                Tex = new[] { "dashParticle" }, Color = Color.FromArgb(0x99, 0xE5, 0x50),
-                Color2 = Color.FromArgb(0xDD, 0xFF, 0xBC), BlinkColor = true,
-                LifeMin = .6f, LifeMax = 1.2f, Size = 1f,
-                SpeedMin = 20f, SpeedMax = 40f, SpeedMultiplier = .4f, LateFade = true
-            };
-            seekerStomp = seekerAttack;
-            // Bumper.P_Launch and P_Ambience. The teal pair is the bumper's own; the rect is
-            // the four-by-two particles/rect the game draws them all with.
-            bumperLaunch = new PType
-            {
-                Tex = new[] { "rect" }, Color = Color.FromArgb(0x47, 0xB5, 0xCC),
-                Color2 = Color.FromArgb(0xC4, 0xF4, 0xFF), BlinkColor = true,
-                LifeMin = .6f, LifeMax = 1.2f, Size = .5f, SizeRange = .2f,
-                SpeedMin = 40f, SpeedMax = 140f, SpeedMultiplier = .1f,
-                GravY = 10f, LateFade = true
-            };
-            bumperAmbience = new PType
-            {
-                Tex = new[] { "rect" }, Color = Color.FromArgb(0x47, 0xB5, 0xCC),
-                Color2 = Color.FromArgb(0xC4, 0xF4, 0xFF), BlinkColor = true,
-                LifeMin = .2f, LifeMax = .4f, Size = .5f, SizeRange = .2f,
-                SpeedMin = 10f, SpeedMax = 20f
-            };
             // CrushBlock.P_Activate, P_Crushing and P_Impact. The first two are the same
             // particles/rect the bumper's are; the impact is the dust smoke, slower and
             // longer-lived than her footsteps kick it up.
@@ -487,28 +403,8 @@ namespace DeskMadeline
                 Size = 9.6f, SizeRange = 4f,
                 SpeedMin = 8f, SpeedMax = 12f, ScaleOut = true
             };
-            seekerHitWall = new PType
-            {
-                Tex = new[] { "dashParticle" }, Color = Color.FromArgb(0x99, 0xE5, 0x50),
-                Color2 = Color.FromArgb(0xDD, 0xFF, 0xBC), BlinkColor = true,
-                LifeMin = .6f, LifeMax = 1.2f, Size = 1f,
-                SpeedMin = 30f, SpeedMax = 60f, SpeedMultiplier = .4f, LateFade = true
-            };
-            seekerRegen = new PType
-            {
-                Tex = new[] { "dashParticle" }, Color = Color.FromArgb(0xCB, 0xDB, 0xFC),
-                Color2 = Color.FromArgb(0x57, 0x5F, 0xD9), BlinkColor = true,
-                LifeMin = .4f, LifeMax = 1.2f, Size = 1f,
-                SpeedMin = 20f, SpeedMax = 100f, SpeedMultiplier = .4f, LateFade = true
-            };
-            // ParticleTypes.cs: TheoCrystal.P_Impact.
-            theoImpact = new PType
-            {
-                Tex = new[] { "dashParticle" }, Color = Color.FromArgb(0xCB, 0xDB, 0xFC),
-                LifeMin = .3f, LifeMax = .8f, Size = 1f,
-                SpeedMin = 10f, SpeedMax = 20f, SpeedMultiplier = .1f, LateFade = true
-            };
             ApplySpriteBank();
+            InitDesktopFeatures();
             player.Sprite.Play("wakeUp");   // Play wake-up animation on startup
 
             // ---- Spawn point: bottom-center of primary working area ----
@@ -575,6 +471,7 @@ namespace DeskMadeline
                 0, 0, 0, 0, Win32.SWP_NOMOVE | Win32.SWP_NOSIZE | Win32.SWP_NOACTIVATE);
             EnumerateWindows();
             RebuildSolids(1f / 60f);
+            PrepareDesktopItems();
             player.Hair.Reset(new PointF(player.Pos.X, player.Pos.Y - 9), player.Facing);
         }
 
@@ -860,6 +757,7 @@ namespace DeskMadeline
         void Tick(float dt)
         {
             soundEffects.Update();
+            DrainPendingDesktopActions();
             if (pendingSkinId != null)
             {
                 string id = pendingSkinId;
@@ -872,167 +770,20 @@ namespace DeskMadeline
                 // A pick made during the load stays pending for the next tick.
                 Interlocked.CompareExchange(ref pendingSkinId, null, id);
                 ApplySpriteBank();
+                ReloadDesktopBankResources();
                 settings.Skin = skin?.Id ?? SkinManager.DefaultId;
                 settings.Save();
                 Log("skin -> " + (skin?.DisplayName ?? "default"));
             }
 
-            int spawnCount = Interlocked.Exchange(ref pendingGliderSpawns, 0);
-            for (int i = 0; i < spawnCount; i++)
-            {
-                // Spawn just above and in front of Madeline, as a normal unheld
-                // Glider actor rather than placing it directly in her pickup box.
-                var glider = new Glider(new PointF(
-                    player.Pos.X + player.Facing * (18f + i * 5f), player.Pos.Y - 16f));
-                gliders.Add(glider);
-                holdables.Add(glider);
-            }
-            if (spawnCount > 0 && IsHandleCreated)
-                BeginInvoke(new Action(EnsureGliderWindows));
-
-            int seekerSpawnCount = Interlocked.Exchange(ref pendingSeekerSpawns, 0);
-            for (int i = 0; i < seekerSpawnCount; i++)
-            {
-                PointF desired = new PointF(
-                    player.Pos.X + player.Facing * 48f, player.Pos.Y - 24f);
-                PointF? spawn = FindFreeSeekerSpawn(desired, player.Facing);
-                if (spawn.HasValue) seekers.Add(new Seeker(spawn.Value));
-            }
-            if (seekerSpawnCount > 0 && IsHandleCreated)
-                BeginInvoke(new Action(EnsureSeekerWindows));
-
-            int bumperSpawnCount = Interlocked.Exchange(ref pendingBumperSpawns, 0);
-            for (int i = 0; i < bumperSpawnCount; i++)
-                bumpers.Add(new Bumper(new PointF(
-                    player.Pos.X + player.Facing * (40f + i * 30f), player.Pos.Y - 20f)));
-            if (bumperSpawnCount > 0 && IsHandleCreated)
-                BeginInvoke(new Action(EnsureBumperWindows));
-
-            int pufferSpawnCount = Interlocked.Exchange(ref pendingPufferSpawns, 0);
-            for (int i = 0; i < pufferSpawnCount; i++)
-                puffers.Add(new Puffer(new PointF(
-                    player.Pos.X + player.Facing * (40f + i * 30f), player.Pos.Y - 20f),
-                    player.Facing > 0));
-            if (pufferSpawnCount > 0 && IsHandleCreated)
-                BeginInvoke(new Action(EnsurePufferWindows));
-
-            int theoSpawnCount = Interlocked.Exchange(ref pendingTheoSpawns, 0);
-            for (int i = 0; i < theoSpawnCount; i++)
-            {
-                var theo = new TheoCrystal(new PointF(
-                    player.Pos.X + player.Facing * (20f + i * 8f), player.Pos.Y - 12f));
-                theos.Add(theo);
-                holdables.Add(theo);
-            }
-            if (theoSpawnCount > 0 && IsHandleCreated)
-                BeginInvoke(new Action(EnsureTheoWindows));
-
-            int removeFlags = Interlocked.Exchange(ref pendingRemoveAllEntities, 0);
-            if ((removeFlags & 1) != 0)
-                lock (pendingGliderRemovals)
-                    foreach (Glider glider in gliders) pendingGliderRemovals.Enqueue(glider);
-            if ((removeFlags & 2) != 0)
-                lock (pendingSeekerRemovals)
-                    foreach (Seeker seeker in seekers) pendingSeekerRemovals.Enqueue(seeker);
-            if ((removeFlags & 4) != 0)
-                lock (pendingTheoRemovals)
-                    foreach (TheoCrystal theo in theos) pendingTheoRemovals.Enqueue(theo);
-            if ((removeFlags & 8) != 0)
-                lock (pendingBumperRemovals)
-                    foreach (Bumper bumper in bumpers) pendingBumperRemovals.Enqueue(bumper);
-            if ((removeFlags & 16) != 0)
-                lock (pendingPufferRemovals)
-                    foreach (Puffer puffer in puffers) pendingPufferRemovals.Enqueue(puffer);
-
-            lock (pendingGliderRemovals)
-            {
-                while (pendingGliderRemovals.Count > 0)
-                {
-                    Glider glider = pendingGliderRemovals.Dequeue();
-                    if (!gliders.Remove(glider)) continue;
-                    holdables.Remove(glider);
-                    player.ForgetHoldable(glider);
-                    if (draggedGlider == glider) draggedGlider = null;
-                    soundEffects.StopLoop(glider);
-                    if (gliderStampCache.TryGetValue(glider, out GliderStampCache cache))
-                    {
-                        cache.Bitmap?.Dispose();
-                        gliderStampCache.Remove(glider);
-                    }
-                    if (IsHandleCreated) BeginInvoke(new Action(() => CloseGliderWindow(glider)));
-                }
-            }
-
-            lock (pendingTheoRemovals)
-            {
-                while (pendingTheoRemovals.Count > 0)
-                {
-                    TheoCrystal theo = pendingTheoRemovals.Dequeue();
-                    if (!theos.Remove(theo)) continue;
-                    holdables.Remove(theo);
-                    player.ForgetHoldable(theo);
-                    if (draggedTheo == theo) draggedTheo = null;
-                    soundEffects.StopLoop(theo);
-                    if (IsHandleCreated) BeginInvoke(new Action(() => CloseTheoWindow(theo)));
-                }
-            }
-
-            lock (pendingPufferRemovals)
-            {
-                while (pendingPufferRemovals.Count > 0)
-                {
-                    Puffer puffer = pendingPufferRemovals.Dequeue();
-                    if (!puffers.Remove(puffer)) continue;
-                    if (draggedPuffer == puffer) draggedPuffer = null;
-                    if (pufferStampCache.TryGetValue(puffer, out GliderStampCache pufferCache))
-                    {
-                        pufferCache.Bitmap?.Dispose();
-                        pufferStampCache.Remove(puffer);
-                    }
-                    if (IsHandleCreated) BeginInvoke(new Action(() => ClosePufferWindow(puffer)));
-                }
-            }
-
-            lock (pendingBumperRemovals)
-            {
-                while (pendingBumperRemovals.Count > 0)
-                {
-                    Bumper bumper = pendingBumperRemovals.Dequeue();
-                    if (!bumpers.Remove(bumper)) continue;
-                    if (draggedBumper == bumper) draggedBumper = null;
-                    if (bumperStampCache.TryGetValue(bumper, out GliderStampCache bumperCache))
-                    {
-                        bumperCache.Bitmap?.Dispose();
-                        bumperStampCache.Remove(bumper);
-                    }
-                    if (IsHandleCreated) BeginInvoke(new Action(() => CloseBumperWindow(bumper)));
-                }
-            }
-
-            lock (pendingSeekerRemovals)
-            {
-                while (pendingSeekerRemovals.Count > 0)
-                {
-                    Seeker seeker = pendingSeekerRemovals.Dequeue();
-                    if (!seekers.Remove(seeker)) continue;
-                    if (draggedSeeker == seeker) draggedSeeker = null;
-                    soundEffects.StopLoop(seeker);
-                    if (seekerStampCache.TryGetValue(seeker, out GliderStampCache cache))
-                    {
-                        cache.Bitmap?.Dispose();
-                        seekerStampCache.Remove(seeker);
-                    }
-                    foreach (SeekerTrail trail in seeker.Trails) trail.Stamp?.Dispose();
-                    if (IsHandleCreated) BeginInvoke(new Action(() => CloseSeekerWindow(seeker)));
-                }
-            }
-
             // Apply pending scale change
             if (pendingScale > 0)
             {
+                int oldScale = GameScale;
                 GameScale = pendingScale;
                 pendingScale = -1;
                 presenter.Resize(GameScale);
+                HandleDesktopScaleChange(oldScale, GameScale);
                 pollCounter = 999; // Immediately re-poll platforms (units changed)
             }
 
@@ -1044,15 +795,24 @@ namespace DeskMadeline
             }
             RebuildSolids(dt);
 
+            float step = dt * AdvanceDesktopHeartPickup(dt);
+            PrepareDesktopItems();
+            if (step == 0f)
+            {
+                AdvanceDesktopCourse();
+                return;
+            }
+
             if (introWakeUp)
             {
                 // Startup wake-up: freeze physics, play only wakeUp + hair sim; switch to idle when done.
                 float hx = 0f, hy = 0f;
                 if (HairMeta.TryGet(player.CurrentFrameId, out var wm)) { hx = wm.Offset.X; hy = wm.Offset.Y; }
-                player.UpdateHairOnly(dt, hx, hy);
-                player.Sprite.Update(dt);
+                player.UpdateHairOnly(step, hx, hy);
+                player.Sprite.Update(step);
                 // Its frame callbacks speak through her queue; nothing else drains it this frame.
                 DrainPlayerSounds();
+                AfterDesktopItemsOnly(false, default, step);
                 // wakeUp has no goto: finishing it leaves the sprite on no animation at all.
                 if (player.Sprite.CurrentAnimationID == "" && player.Sprite.LastAnimationID == "wakeUp")
                 {
@@ -1064,7 +824,7 @@ namespace DeskMadeline
             }
 
             // Input
-            var input = SampleInput();
+            var input = SampleInput(step);
             if (wakeUpPending)
             {
                 // Deferred to the top of a frame on purpose: set mid-frame, introWakeUp's
@@ -1073,18 +833,21 @@ namespace DeskMadeline
                 wakeUpPending = false;
                 introWakeUp = true;
                 player.PlaySprite("wakeUp", true);
+                AfterDesktopItemsOnly(false, default, step);
                 return;
             }
 
             bool frozenAtStart = player.FreezeFramesEnabled && player.IsHitStopped;
             if (!frozenAtStart)
             {
+                sceneTime += step;
+                desktopItems?.BeforePlayer(player, step, sceneTime, input);
                 // Hair/Sprite/Sweat components update before StateMachine in Player.
-                player.Sprite.Update(dt);
-                sweatSprite.Update(dt);
+                player.Sprite.Update(step);
+                sweatSprite.Update(step);
                 if (ParticlesEnabled) EmitAnimationParticles();
 
-                tiredFlashTimer += dt;
+                tiredFlashTimer += step;
                 while (tiredFlashTimer >= 0.05f)
                 {
                     tiredFlashTimer -= 0.05f;
@@ -1095,10 +858,19 @@ namespace DeskMadeline
             // Physics
             int wasState = player.State;
             bool wasDeadOrRespawning = player.IsDead || player.IsRespawning;
+            var expressionBefore = new PetExpressions.PlayerFrame(player);
             // Napping is the shell's animation, not the player's; UpdateSprite lays her down.
             player.Napping = idleDirector.Napping;
-            player.Update(dt, input);
+            player.Update(step, input, sceneTime, CheckDesktopCollisions);
+            AfterDesktopItemsOnly(frozenAtStart, input, step);
             UpdateSoundEffects(wasState);
+            bool controlledByPlayer = !idleDirector.Engaged &&
+                (clickEscape.Active || InputWhenUnfocused || IsPetInputWindow(Win32.GetForegroundWindow()));
+            petExpressions?.Update(step, player, expressionBefore, controlledByPlayer);
+            if (!frozenAtStart && !introWakeUp && (desktopItems == null || !desktopItems.HeartPickupActive) &&
+                desktopBadeline is { Count: > 0 })
+                desktopBadeline.Advance(player, desktopWorld.NearestMonitor(player.Pos), step);
+            AdvanceDesktopCourse();
             if (!wasDeadOrRespawning) ApplyEdgeWrap();
 
             bool playerRespawningNow = player.IsRespawning;
@@ -1106,19 +878,16 @@ namespace DeskMadeline
             {
                 // Level.Reload makes a new Player, and its constructor calls Input.ResetGrab.
                 grabInput.Reset();
-                // Level.Reload recreates room entities in Celeste. Menu-spawned
-                // desktop entities have no map loader, so reset them explicitly.
-                seekerRespawnDormant = true;
-                draggedSeeker = null;
-                foreach (Seeker seeker in seekers)
-                    seeker.ResetForRoomReload(player.Center);
+                // Level.Reload recreates room entities in Celeste. Reset desktop seekers so
+                // they stay dormant until the player presses a real input again.
+                desktopItems?.OnPlayerRespawn(player.Center);
             }
             observedPlayerRespawning = playerRespawningNow;
             // Real hands only: the director walking her about must not count, or she
             // would stroll back over and wake the seeker that just killed her.
             bool anyInput = realInputThisFrame || dragging;
-            if (seekerRespawnDormant && !playerRespawningNow && anyInput)
-                seekerRespawnDormant = false;
+            if (desktopItems?.SeekersDormant == true && !playerRespawningNow && anyInput)
+                desktopItems.WakeSeekers();
 
             // A frame that began frozen only advances the raw freeze countdown.
             if (frozenAtStart)
@@ -1129,7 +898,7 @@ namespace DeskMadeline
 
             // An entity of the scene, so behind the freeze-frame return like the rest of them.
             grabbyIcon.Update(!player.IsDead && !player.IsPreDeath &&
-                grabInput.Mode == GrabModes.Toggle && grabCheck, dt);
+                grabInput.Mode == GrabModes.Toggle && grabCheck, step);
 
             // UpdateSprite ran inside player.Update and chose her animation there.
             bool restartSweat = player.SweatAnimSequenceCount != observedSweatAnimSequenceCount;
@@ -1146,8 +915,8 @@ namespace DeskMadeline
                 hairX = hairMeta.Offset.X;
                 hairY = hairMeta.Offset.Y;
             }
-            player.UpdateHairOnly(dt, hairX, hairY);
-            UpdateCatTail(dt);
+            player.UpdateHairOnly(step, hairX, hairY);
+            UpdateCatTail(step);
 
             // DashBegin starts freeze mid-update, after sprite selection and hair
             // anchoring, but before DashCoroutine creates slash/trail effects.
@@ -1157,132 +926,7 @@ namespace DeskMadeline
                 return;
             }
 
-            var seekerWorldBounds = new RectangleF(
-                virtualDesktop.Left / (float)GameScale,
-                virtualDesktop.Top / (float)GameScale,
-                virtualDesktop.Width / (float)GameScale,
-                virtualDesktop.Height / (float)GameScale);
-
-            foreach (Glider glider in gliders)
-            {
-                glider.Update(dt, input, player.Solids, player.MinX, player.MaxX);
-                while (glider.SoundEvents.Count > 0)
-                {
-                    PlayerSoundEvent sound = glider.SoundEvents.Dequeue();
-                    soundEffects.Play(sound.Path, sound.Parameter, sound.Value);
-                }
-                if (glider.MovementSoundActive)
-                {
-                    soundEffects.StartLoop(glider,
-                        "event:/new_content/game/10_farewell/glider_movement");
-                    soundEffects.SetLoopParameter(glider, "glider_speed", glider.MovementSoundSpeed);
-                }
-                else soundEffects.StopLoop(glider);
-            }
-
-            foreach (TheoCrystal theo in theos)
-            {
-                theo.Update(dt, player, player.Solids, seekerWorldBounds);
-                while (theo.SoundEvents.Count > 0)
-                {
-                    PlayerSoundEvent sound = theo.SoundEvents.Dequeue();
-                    soundEffects.Play(sound.Path, sound.Parameter, sound.Value);
-                }
-                while (theo.ImpactEvents.Count > 0)
-                {
-                    TheoImpactEvent effect = theo.ImpactEvents.Dequeue();
-                    if (ParticlesEnabled)
-                        seekerParticles.Emit(theoImpact, effect.Position.X, effect.Position.Y,
-                            effect.Direction, .87266465f, 12, effect.RangeX, effect.RangeY);
-                }
-                if (theo.Removed)
-                    lock (pendingTheoRemovals) pendingTheoRemovals.Enqueue(theo);
-            }
-
-            foreach (Bumper bumper in bumpers)
-            {
-                if (bumper.Removed) { RequestBumperRemoval(bumper); continue; }
-                int hitsBefore = bumper.Hits;
-                bumper.Update(dt, player);
-                while (bumper.SoundEvents.Count > 0)
-                {
-                    PlayerSoundEvent sound = bumper.SoundEvents.Dequeue();
-                    soundEffects.Play(sound.Path, sound.Parameter, sound.Value);
-                }
-                // The twelve P_Launch particles, thrown the way she went. The dash slash that
-                // goes with them is already hers, from ExplodeLaunch.
-                if (bumper.Hits != hitsBefore)
-                    particles.Emit(bumperLaunch,
-                        bumper.Pos.X + bumper.LaunchDirection.X * 12f,
-                        bumper.Pos.Y + bumper.LaunchDirection.Y * 12f,
-                        (float)Math.Atan2(bumper.LaunchDirection.Y, bumper.LaunchDirection.X),
-                        .6981317f, 12, 3f, 3f);
-                // And the one it gives off while it is waiting to be hit, every twentieth of a
-                // second, thrown outwards from eight pixels out.
-                for (int puff = 0; puff < bumper.AmbientPuffs; puff++)
-                {
-                    float angle = (float)(bumperSparkle.NextDouble() * Math.PI * 2.0);
-                    particles.Emit(bumperAmbience,
-                        bumper.Pos.X + (float)Math.Cos(angle) * 8f,
-                        bumper.Pos.Y + (float)Math.Sin(angle) * 8f,
-                        angle, .5235988f, 1, 2f, 2f);
-                }
-            }
-            foreach (Puffer puffer in puffers)
-            {
-                if (puffer.Removed) { RequestPufferRemoval(puffer); continue; }
-                puffer.Update(dt, player, player.Solids, theos, seekerWorldBounds.Bottom);
-                while (puffer.SoundEvents.Count > 0)
-                {
-                    PlayerSoundEvent sound = puffer.SoundEvents.Dequeue();
-                    soundEffects.Play(sound.Path, sound.Parameter, sound.Value);
-                }
-                // Puffer.Explode throws Seeker.P_Regen in a ring around itself -- the
-                // seeker's particle, borrowed by the game itself rather than by this.
-                for (int burst = 0; burst < puffer.Explosions; burst++)
-                    for (float angle = 0f; angle < (float)(Math.PI * 2.0); angle += .17453292f)
-                    {
-                        float away = 12f + (float)pufferSparkle.NextDouble() * 6f;
-                        particles.Emit(seekerRegen,
-                            puffer.Pos.X + (float)Math.Cos(angle) * away,
-                            puffer.Pos.Y + (float)Math.Sin(angle) * away, angle, .03490659f, 1);
-                    }
-            }
-
-            var seekerCamera = new RectangleF(player.Pos.X - 160f, player.Pos.Y - 90f, 320f, 180f);
-            foreach (Seeker seeker in seekers)
-            {
-                // Squished: it removed itself, and its window and its place in this list go
-                // with it. Nothing else reaps a seeker that decided its own end -- removal has
-                // always come from the tray or from a request, and a crush is neither.
-                if (seeker.Removed) { RequestSeekerRemoval(seeker); continue; }
-                if (seekerRespawnDormant) seeker.UpdateDormant(dt, player.Solids, seekerWorldBounds);
-                else seeker.Update(dt, player, player.Solids, seekerWorldBounds, seekerCamera, theos);
-                while (seeker.SoundEvents.Count > 0)
-                {
-                    PlayerSoundEvent sound = seeker.SoundEvents.Dequeue();
-                    soundEffects.Play(sound.Path, sound.Parameter, sound.Value);
-                }
-                if (seeker.BoopedLoopActive)
-                    soundEffects.StartLoop(seeker, "event:/game/05_mirror_temple/seeker_booped");
-                else soundEffects.StopLoop(seeker);
-                while (seeker.ParticleEvents.Count > 0)
-                {
-                    SeekerParticleEvent effect = seeker.ParticleEvents.Dequeue();
-                    if (!ParticlesEnabled) continue;
-                    PType type = effect.Kind == SeekerParticleKind.HitWall ? seekerHitWall :
-                        effect.Kind == SeekerParticleKind.Stomp ? seekerStomp :
-                        effect.Kind == SeekerParticleKind.Regen ? seekerRegen : seekerAttack;
-                    // ParticleType.DirectionRange is the full arc; ParticleSystem.Emit
-                    // accepts a +/- half-range.
-                    float directionRange = effect.Kind == SeekerParticleKind.Regen
-                        ? (float)Math.PI / 6f : .87266465f;
-                    seekerParticles.Emit(type, effect.Position.X, effect.Position.Y, effect.Direction,
-                        directionRange, effect.Count, effect.RangeX, effect.RangeY);
-                }
-            }
-
-            UpdateWavedashWaves(dt);
+            UpdateWavedashWaves(step);
 
             // Back onto a display first; only a position no display can account for resets.
             SnapIntoView();
@@ -1293,76 +937,30 @@ namespace DeskMadeline
             // Particles (run/land/jump/dash) + dash slash timing
             if (ParticlesEnabled)
             {
-                EmitPlayerParticles(dt, wasState);
-                particles.Update(dt);
-                seekerParticles.Update(dt);
+                EmitPlayerParticles(step, wasState);
+                particles.Update(step);
             }
             else
             {
                 particles.Clear();
-                seekerParticles.Clear();
                 observedJumpEffectCount = player.JumpEffectCount;
                 observedWallJumpEffectCount = player.WallJumpEffectCount;
                 observedLandingEffectCount = player.LandingEffectCount;
             }
 
-            UpdateDashCoreVisuals(dt);
+            UpdateDashCoreVisuals(step);
         }
 
         static Color Rgb(int value) => Color.FromArgb((value >> 16) & 255, (value >> 8) & 255, value & 255);
         static int RgbValue(Color value) => (value.R << 16) | (value.G << 8) | value.B;
-
-        PointF? FindFreeSeekerSpawn(PointF desired, int facing)
-        {
-            bool Free(PointF candidate)
-            {
-                var bounds = new RectangleF(
-                    virtualDesktop.Left / (float)GameScale + 3f,
-                    virtualDesktop.Top / (float)GameScale - 5f,
-                    virtualDesktop.Width / (float)GameScale - 6f,
-                    virtualDesktop.Height / (float)GameScale + 2f);
-                if (!bounds.Contains(candidate)) return false;
-                foreach (Solid solid in player.Solids)
-                    if (candidate.X - 3f < solid.R && candidate.X + 3f > solid.L &&
-                        candidate.Y - 3f < solid.B && candidate.Y + 3f > solid.T)
-                        return false;
-                foreach (Seeker seeker in seekers)
-                    if (!seeker.Removed && Math.Abs(candidate.X - seeker.Pos.X) < 6f &&
-                        Math.Abs(candidate.Y - seeker.Pos.Y) < 6f)
-                        return false;
-                return true;
-            }
-
-            if (Free(desired)) return desired;
-            int direction = facing == 0 ? 1 : facing;
-            // The physics hitbox is 6x6. Eight-pixel steps leave a small visible
-            // gap and keep repeated menu spawns close to the requested position.
-            for (int ring = 1; ring <= 12; ring++)
-            {
-                float d = ring * 8f;
-                PointF[] candidates =
-                {
-                    new PointF(desired.X + direction * d, desired.Y),
-                    new PointF(desired.X - direction * d, desired.Y),
-                    new PointF(desired.X, desired.Y - d),
-                    new PointF(desired.X, desired.Y + d),
-                    new PointF(desired.X + direction * d, desired.Y - d),
-                    new PointF(desired.X - direction * d, desired.Y - d),
-                    new PointF(desired.X + direction * d, desired.Y + d),
-                    new PointF(desired.X - direction * d, desired.Y + d)
-                };
-                foreach (PointF candidate in candidates)
-                    if (Free(candidate)) return candidate;
-            }
-            // Do not create an overlapping actor if the compact spawn area is full.
-            return null;
-        }
 
         void UpdateSoundEffects(int wasState)
         {
             if (wasState == Player.StDreamDash && player.State != Player.StDreamDash)
                 soundEffects.StopLoop();
             DrainPlayerSounds();
+            if (player.State == Player.StStarFly)
+                soundEffects.SetLoopParameter(Player.StarFlyLoop, "feather_speed", player.StarFlyHasInput ? 1f : 0f);
             if (player.Ducking != soundDucking)
             {
                 // orig_Update sounds the duck wherever it happens, but standing up only counts
@@ -1396,6 +994,7 @@ namespace DeskMadeline
             while (player.SoundEvents.Count > 0)
             {
                 PlayerSoundEvent sound = player.SoundEvents.Dequeue();
+                desktopBadeline?.RecordSound(sound);
                 if (sound.IsStop) { soundEffects.StopLoop(sound.Key); continue; }
                 if (sound.Key != null) { soundEffects.PlayKept(sound.Key, sound.Path); continue; }
                 soundEffects.Play(sound.Path, sound.Parameter, sound.Value);
@@ -1865,19 +1464,19 @@ namespace DeskMadeline
             }
         }
 
-        PetInput SampleInput()
+        PetInput SampleInput(float dt)
         {
             var input = new PetInput();
             // GetAsyncKeyState and XInput are both global. By default they are gated to
             // this pet's focus; the explicit menu opt-in permits reading them while
             // unfocused. No hook is installed and keys are never swallowed from other apps.
-            bool blocked = dragging || draggedGlider != null || draggedTheo != null ||
-                draggedSeeker != null || draggedBumper != null || draggedPuffer != null ||
+            bool itemDragging = desktopItems != null && desktopItems.IsDragging;
+            bool blocked = dragging || desktopDragActive || itemDragging ||
                 (!InputWhenUnfocused && !IsPetInputWindow(Win32.GetForegroundWindow())) ||
                 // Keys pressed in a fullscreen game are the game's, whatever the opt-in says.
                 (avoidFullscreen && foregroundFullscreen);
-            bool useKeys = InputEnabled && !blocked;
-            bool usePad = PadInputEnabled && !blocked;
+            bool useKeys = InputEnabled && !blocked && !clickEscape.Active;
+            bool usePad = PadInputEnabled && !blocked && !clickEscape.Active;
 
             // Read on every frame, gated or not, the way MInput.Update does: what is wanted from
             // a gated frame is that it be remembered, so that a key still held when the pet is
@@ -1886,8 +1485,19 @@ namespace DeskMadeline
             PadState pad = PadInputEnabled ? XInputPad.Poll() : default;
             PadState padBefore = prevPad;
             prevPad = pad;
-            realInputThisFrame = dragging || draggedGlider != null || draggedTheo != null ||
-                draggedSeeker != null || draggedBumper != null || draggedPuffer != null;
+            controllerRumble?.Advance(dt, pad.ConnectedMask,
+                PadInputEnabled && !blocked && !player.BeingDragged);
+
+            if (clickEscape.Active)
+            {
+                realInputThisFrame = true;
+                grabCheck = false;
+                idleDirector.NoteRealInput();
+                idleDirector.ConsumeWakeRequest();
+                return clickEscape.Sample(player, dt);
+            }
+
+            realInputThisFrame = dragging || desktopDragActive || itemDragging;
             // A gated frame gives her nothing of the player's, a latched Toggle included: the
             // latch waits for focus to come back, as a held key would be read again.
             grabCheck = false;
@@ -1918,11 +1528,16 @@ namespace DeskMadeline
             input.GliderMoveY = gliderMoveY.Update(
                 Held(PetAction.Up, PadBindings.GliderMoveYThreshold),
                 Held(PetAction.Down, PadBindings.GliderMoveYThreshold));
-            // Input.Feather is a joystick on the move bindings at the aim deadzone.
-            input.FeatherX = featherX.Update(Held(PetAction.Left, PadBindings.AimThreshold),
+            // Input.Feather is a joystick on the move bindings at the aim deadzone; preserve
+            // continuous left-stick angles when a controller is deflected beyond the deadzone.
+            float digitalFeatherX = featherX.Update(Held(PetAction.Left, PadBindings.AimThreshold),
                 Held(PetAction.Right, PadBindings.AimThreshold));
-            input.FeatherY = featherY.Update(Held(PetAction.Up, PadBindings.AimThreshold),
+            float digitalFeatherY = featherY.Update(Held(PetAction.Up, PadBindings.AimThreshold),
                 Held(PetAction.Down, PadBindings.AimThreshold));
+            bool analogFeather = usePad && (pad.LeftX * pad.LeftX + pad.LeftY * pad.LeftY) >=
+                PadBindings.AimThreshold * PadBindings.AimThreshold;
+            input.FeatherX = analogFeather ? pad.LeftX : digitalFeatherX;
+            input.FeatherY = analogFeather ? -pad.LeftY : digitalFeatherY;
             input.JumpHeld = jump;
             grabCheck = grabInput.Check(grab);
             input.GrabHeld = grabCheck;
@@ -1961,7 +1576,8 @@ namespace DeskMadeline
         /// </summary>
         PetInput AutonomyOr(PetInput real)
         {
-            if (realInputThisFrame)
+            if (realInputThisFrame || desktopItems?.Course != null ||
+                desktopItems?.HeartPickupActive == true || clickEscape.Active)
             {
                 if (IdleDebugWanted) IdleDebugText = "the player is at the keys";
                 idleDirector.NoteRealInput();
@@ -2029,6 +1645,10 @@ namespace DeskMadeline
             return list;
         }
 
+        static readonly List<Glider> EmptyGliders = new List<Glider>();
+        static readonly List<Seeker> EmptySeekers = new List<Seeker>();
+        static readonly List<Puffer> EmptyPuffers = new List<Puffer>();
+
         IdleContext BuildIdleContext()
         {
             float s = GameScale;
@@ -2052,10 +1672,10 @@ namespace DeskMadeline
                 EdgesClimbable = (edgeWrapMode & 1) == 0,
                 EdgeLeft = player.MinX,
                 EdgeRight = player.MaxX,
-                SeekersDormant = seekerRespawnDormant,
-                Gliders = gliders,
-                Seekers = seekers,
-                Puffers = puffers,
+                SeekersDormant = desktopItems?.SeekersDormant == true,
+                Gliders = desktopItems?.Gliders ?? EmptyGliders,
+                Seekers = desktopItems?.Seekers ?? EmptySeekers,
+                Puffers = desktopItems?.Puffers ?? EmptyPuffers,
                 Windows = idleWindowsScratch,
             };
         }
@@ -2066,330 +1686,10 @@ namespace DeskMadeline
         internal bool IsPetInputWindow(IntPtr hwnd)
         {
             if (hwnd == Handle) return true;
-            lock (gliderWindowLock)
-                if (gliderWindows.Values.Any(window => window.IsHandleCreated && window.Handle == hwnd)) return true;
-            lock (theoWindowLock)
-                if (theoWindows.Values.Any(window => window.IsHandleCreated && window.Handle == hwnd)) return true;
-            lock (seekerWindowLock)
-                if (seekerWindows.Values.Any(window => window.IsHandleCreated && window.Handle == hwnd))
-                    return true;
-            lock (bumperWindowLock)
-                if (bumperWindows.Values.Any(window => window.IsHandleCreated && window.Handle == hwnd))
-                    return true;
-            lock (pufferWindowLock)
-                return pufferWindows.Values.Any(window => window.IsHandleCreated && window.Handle == hwnd);
-        }
-
-        void EnsureTheoWindows()
-        {
-            lock (theoWindowLock)
-            {
-                foreach (TheoCrystal theo in theos)
-                {
-                    if (theoWindows.ContainsKey(theo)) continue;
-                    var window = new TheoInputWindow(this, theo);
-                    theoWindows[theo] = window;
-                    window.Show();
-                }
-            }
-        }
-
-        internal void RequestTheoRemoval(TheoCrystal theo)
-        {
-            lock (pendingTheoRemovals) pendingTheoRemovals.Enqueue(theo);
-            BeginInvoke(new Action(() => CloseTheoWindow(theo)));
-        }
-
-        void CloseTheoWindow(TheoCrystal theo)
-        {
-            lock (theoWindowLock)
-            {
-                if (!theoWindows.TryGetValue(theo, out TheoInputWindow window)) return;
-                theoWindows.Remove(theo); window.Close(); window.Dispose();
-            }
-        }
-
-        internal void BeginTheoDrag(TheoCrystal theo)
-        {
-            Point cursor = Cursor.Position;
-            theo.BeginDrag(player);
-            draggedTheo = theo;
-            theoDragOffset = new PointF(cursor.X / (float)GameScale - theo.Pos.X,
-                cursor.Y / (float)GameScale - theo.Pos.Y);
-            lastTheoCursor = cursor;
-            theoCursorVelocity = PointF.Empty;
-        }
-
-        internal void ContinueTheoDrag(TheoCrystal theo)
-        {
-            if (draggedTheo != theo) return;
-            Point cursor = Cursor.Position;
-            const float dt = 1f / 60f;
-            theoCursorVelocity = new PointF(
-                theoCursorVelocity.X * .7f + (cursor.X - lastTheoCursor.X) / GameScale / dt * .3f,
-                theoCursorVelocity.Y * .7f + (cursor.Y - lastTheoCursor.Y) / GameScale / dt * .3f);
-            lastTheoCursor = cursor;
-            theo.DragTo(new PointF(cursor.X / (float)GameScale - theoDragOffset.X,
-                cursor.Y / (float)GameScale - theoDragOffset.Y));
-        }
-
-        internal void EndTheoDrag(TheoCrystal theo)
-        {
-            if (draggedTheo != theo) return;
-            float vx = theoCursorVelocity.X * .6f, vy = theoCursorVelocity.Y * .6f;
-            float length = (float)Math.Sqrt(vx * vx + vy * vy);
-            if (length > 400f) { vx *= 400f / length; vy *= 400f / length; }
-            if (length < 30f) vx = vy = 0f;
-            theo.EndDrag(new PointF(vx, vy));
-            draggedTheo = null;
-        }
-
-        void EnsurePufferWindows()
-        {
-            lock (pufferWindowLock)
-            {
-                foreach (Puffer puffer in puffers)
-                {
-                    if (pufferWindows.ContainsKey(puffer)) continue;
-                    var window = new PufferInputWindow(this, puffer);
-                    pufferWindows[puffer] = window;
-                    window.Show();
-                }
-            }
-        }
-
-        internal void RequestPufferRemoval(Puffer puffer)
-        {
-            lock (pendingPufferRemovals) pendingPufferRemovals.Enqueue(puffer);
-            BeginInvoke(new Action(() => ClosePufferWindow(puffer)));
-        }
-
-        void ClosePufferWindow(Puffer puffer)
-        {
-            lock (pufferWindowLock)
-            {
-                if (!pufferWindows.TryGetValue(puffer, out PufferInputWindow window)) return;
-                pufferWindows.Remove(puffer);
-                window.Close();
-                window.Dispose();
-            }
-        }
-
-        internal void BeginPufferDrag(Puffer puffer)
-        {
-            Point cursor = Cursor.Position;
-            puffer.BeginDrag();
-            draggedPuffer = puffer;
-            pufferDragOffset = new PointF(cursor.X / (float)GameScale - puffer.Pos.X,
-                cursor.Y / (float)GameScale - puffer.Pos.Y);
-        }
-
-        internal void ContinuePufferDrag(Puffer puffer)
-        {
-            if (draggedPuffer != puffer) return;
-            Point cursor = Cursor.Position;
-            puffer.DragTo(new PointF(cursor.X / (float)GameScale - pufferDragOffset.X,
-                cursor.Y / (float)GameScale - pufferDragOffset.Y));
-        }
-
-        internal void EndPufferDrag(Puffer puffer)
-        {
-            if (draggedPuffer != puffer) return;
-            puffer.EndDrag();
-            draggedPuffer = null;
-        }
-
-        void EnsureBumperWindows()
-        {
-            lock (bumperWindowLock)
-            {
-                foreach (Bumper bumper in bumpers)
-                {
-                    if (bumperWindows.ContainsKey(bumper)) continue;
-                    var window = new BumperInputWindow(this, bumper);
-                    bumperWindows[bumper] = window;
-                    window.Show();
-                }
-            }
-        }
-
-        internal void RequestBumperRemoval(Bumper bumper)
-        {
-            lock (pendingBumperRemovals) pendingBumperRemovals.Enqueue(bumper);
-            BeginInvoke(new Action(() => CloseBumperWindow(bumper)));
-        }
-
-        void CloseBumperWindow(Bumper bumper)
-        {
-            lock (bumperWindowLock)
-            {
-                if (!bumperWindows.TryGetValue(bumper, out BumperInputWindow window)) return;
-                bumperWindows.Remove(bumper);
-                window.Close();
-                window.Dispose();
-            }
-        }
-
-        internal void BeginBumperDrag(Bumper bumper)
-        {
-            Point cursor = Cursor.Position;
-            bumper.BeginDrag();
-            draggedBumper = bumper;
-            bumperDragOffset = new PointF(cursor.X / (float)GameScale - bumper.Anchor.X,
-                cursor.Y / (float)GameScale - bumper.Anchor.Y);
-        }
-
-        internal void ContinueBumperDrag(Bumper bumper)
-        {
-            if (draggedBumper != bumper) return;
-            Point cursor = Cursor.Position;
-            bumper.DragTo(new PointF(cursor.X / (float)GameScale - bumperDragOffset.X,
-                cursor.Y / (float)GameScale - bumperDragOffset.Y));
-        }
-
-        internal void EndBumperDrag(Bumper bumper)
-        {
-            if (draggedBumper != bumper) return;
-            bumper.EndDrag();
-            draggedBumper = null;
-        }
-
-        void EnsureSeekerWindows()
-        {
-            lock (seekerWindowLock)
-            {
-                foreach (Seeker seeker in seekers)
-                {
-                    if (seekerWindows.ContainsKey(seeker)) continue;
-                    var window = new SeekerInputWindow(this, seeker);
-                    seekerWindows[seeker] = window;
-                    window.Show();
-                }
-            }
-        }
-
-        internal void RequestSeekerRemoval(Seeker seeker)
-        {
-            lock (pendingSeekerRemovals) pendingSeekerRemovals.Enqueue(seeker);
-            BeginInvoke(new Action(() => CloseSeekerWindow(seeker)));
-        }
-
-        void CloseSeekerWindow(Seeker seeker)
-        {
-            lock (seekerWindowLock)
-            {
-                if (!seekerWindows.TryGetValue(seeker, out SeekerInputWindow window)) return;
-                seekerWindows.Remove(seeker);
-                window.Close();
-                window.Dispose();
-            }
-        }
-
-        internal void BeginSeekerDrag(Seeker seeker)
-        {
-            Point cursor = Cursor.Position;
-            seeker.BeginDrag();
-            draggedSeeker = seeker;
-            seekerDragOffset = new PointF(cursor.X / (float)GameScale - seeker.Pos.X,
-                cursor.Y / (float)GameScale - seeker.Pos.Y);
-            lastSeekerCursor = cursor;
-            seekerCursorVelocity = PointF.Empty;
-        }
-
-        internal void ContinueSeekerDrag(Seeker seeker)
-        {
-            if (draggedSeeker != seeker) return;
-            Point cursor = Cursor.Position;
-            const float dt = 1f / 60f;
-            seekerCursorVelocity = new PointF(
-                seekerCursorVelocity.X * .7f + (cursor.X - lastSeekerCursor.X) / GameScale / dt * .3f,
-                seekerCursorVelocity.Y * .7f + (cursor.Y - lastSeekerCursor.Y) / GameScale / dt * .3f);
-            lastSeekerCursor = cursor;
-            seeker.DragTo(new PointF(cursor.X / (float)GameScale - seekerDragOffset.X,
-                cursor.Y / (float)GameScale - seekerDragOffset.Y));
-        }
-
-        internal void EndSeekerDrag(Seeker seeker)
-        {
-            if (draggedSeeker != seeker) return;
-            float vx = seekerCursorVelocity.X * .6f, vy = seekerCursorVelocity.Y * .6f;
-            float length = (float)Math.Sqrt(vx * vx + vy * vy);
-            if (length > 400f) { vx *= 400f / length; vy *= 400f / length; }
-            if (length < 30f) vx = vy = 0f;
-            seeker.EndDrag(new PointF(vx, vy));
-            draggedSeeker = null;
-        }
-
-        void EnsureGliderWindows()
-        {
-            lock (gliderWindowLock)
-            {
-                foreach (Glider glider in gliders)
-                {
-                    if (gliderWindows.ContainsKey(glider)) continue;
-                    var window = new JellyInputWindow(this, glider);
-                    gliderWindows[glider] = window;
-                    window.Show();
-                }
-            }
+            return HasDesktopItemWindow(hwnd);
         }
 
         internal string Localize(string key) => Loc.T(key);
-
-        internal void RequestGliderRemoval(Glider glider)
-        {
-            lock (pendingGliderRemovals)
-                pendingGliderRemovals.Enqueue(glider);
-
-            // Let the ToolStrip click finish before disposing its owner window.
-            BeginInvoke(new Action(() => CloseGliderWindow(glider)));
-        }
-
-        void CloseGliderWindow(Glider glider)
-        {
-            lock (gliderWindowLock)
-            {
-                if (!gliderWindows.TryGetValue(glider, out JellyInputWindow window)) return;
-                gliderWindows.Remove(glider);
-                window.Close();
-                window.Dispose();
-            }
-        }
-
-        internal void BeginGliderDrag(Glider glider)
-        {
-            Point cursor = Cursor.Position;
-            glider.BeginDrag(player);
-            draggedGlider = glider;
-            gliderDragOffset = new PointF(cursor.X / (float)GameScale - glider.Pos.X,
-                cursor.Y / (float)GameScale - glider.Pos.Y);
-            lastGliderCursor = cursor;
-            gliderCursorVelocity = PointF.Empty;
-        }
-
-        internal void ContinueGliderDrag(Glider glider)
-        {
-            if (draggedGlider != glider) return;
-            Point cursor = Cursor.Position;
-            const float dt = 1f / 60f;
-            gliderCursorVelocity = new PointF(
-                gliderCursorVelocity.X * 0.7f + (cursor.X - lastGliderCursor.X) / GameScale / dt * 0.3f,
-                gliderCursorVelocity.Y * 0.7f + (cursor.Y - lastGliderCursor.Y) / GameScale / dt * 0.3f);
-            lastGliderCursor = cursor;
-            glider.DragTo(new PointF(cursor.X / (float)GameScale - gliderDragOffset.X,
-                cursor.Y / (float)GameScale - gliderDragOffset.Y));
-        }
-
-        internal void EndGliderDrag(Glider glider)
-        {
-            if (draggedGlider != glider) return;
-            float vx = gliderCursorVelocity.X * 0.6f, vy = gliderCursorVelocity.Y * 0.6f;
-            float length = (float)Math.Sqrt(vx * vx + vy * vy);
-            if (length > 400f) { vx *= 400f / length; vy *= 400f / length; }
-            if (length < 30f) vx = vy = 0f;
-            glider.EndDrag(new PointF(vx, vy));
-            draggedGlider = null;
-        }
 
         // ================= Platforms (windows are platforms; hollow borders) =================
         /// <summary>Physical pixels to game pixels, snapped to the whole-pixel grid.</summary>
@@ -2527,10 +1827,11 @@ namespace DeskMadeline
 
         void SweepEntities(List<Solid> solids, IntPtr window, float dx, float dy, bool teleported)
         {
+            if (desktopItems == null) return;
             foreach (Solid piece in solids)
             {
                 if (piece.Id != window) continue;
-                foreach (Glider glider in gliders)
+                foreach (Glider glider in desktopItems.Gliders)
                 {
                     if (glider.IsHeld || glider.BeingDragged) continue;
                     var at = glider.Pos;
@@ -2543,7 +1844,7 @@ namespace DeskMadeline
                         0f, piece, dx, dy);
                     glider.Pos = at;
                 }
-                foreach (TheoCrystal theo in theos)
+                foreach (TheoCrystal theo in desktopItems.Theos)
                 {
                     if (theo.IsHeld || theo.BeingDragged || theo.Removed || theo.IsDying) continue;
                     var at = theo.Pos;
@@ -2555,7 +1856,7 @@ namespace DeskMadeline
                         theo.Crush();
                     theo.SnapIntoView(at);
                 }
-                foreach (Puffer puffer in puffers)
+                foreach (Puffer puffer in desktopItems.Puffers)
                 {
                     if (puffer.Removed || puffer.BeingDragged ||
                         puffer.State == Puffer.States.Gone) continue;
@@ -2567,10 +1868,10 @@ namespace DeskMadeline
                     var floating = puffer.Pos;
                     if (!ActorSweep.Push(solids, ref floating, Puffer.HalfWidth,
                             -Puffer.HalfHeight, Puffer.HalfHeight, piece, dx, dy))
-                        puffer.Squish(player, solids, theos);
+                        puffer.Squish(player, solids, desktopItems.Theos);
                     puffer.Pos = floating;
                 }
-                foreach (Seeker seeker in seekers)
+                foreach (Seeker seeker in desktopItems.Seekers)
                 {
                     if (seeker.Removed) continue;
                     var at = seeker.Pos;
@@ -2581,7 +1882,6 @@ namespace DeskMadeline
                     if (!ActorSweep.Push(solids, ref at, Seeker.HalfSize,
                         -Seeker.HalfSize, Seeker.HalfSize, piece, dx, dy))
                     {
-                        AddDeathBurst(seeker.Pos, Color.HotPink);
                         seeker.Crush();
                     }
                     seeker.Pos = at;
@@ -2624,14 +1924,15 @@ namespace DeskMadeline
             {
                 if (ridden.Contains(piece.Id)) continue;
                 if (player.IsRiding(piece)) { ridden.Add(piece.Id); continue; }
-                foreach (Glider glider in gliders)
+                if (desktopItems == null) continue;
+                foreach (Glider glider in desktopItems.Gliders)
                     if (!glider.IsHeld && ActorSweep.RidingOn(piece, glider.Pos, Glider.HalfWidth, 0f))
                         ridden.Add(piece.Id);
-                foreach (TheoCrystal theo in theos)
+                foreach (TheoCrystal theo in desktopItems.Theos)
                     if (!theo.IsHeld && !theo.Removed &&
                         ActorSweep.RidingOn(piece, theo.Pos, TheoCrystal.HalfWidth, 0f))
                         ridden.Add(piece.Id);
-                foreach (Seeker seeker in seekers)
+                foreach (Seeker seeker in desktopItems.Seekers)
                     if (!seeker.Removed &&
                         ActorSweep.RidingOn(piece, seeker.Pos, Seeker.HalfSize, Seeker.HalfSize))
                         ridden.Add(piece.Id);
@@ -2851,8 +2152,8 @@ namespace DeskMadeline
                 // frames out of six holding still, and a clock that only ran when something had
                 // already moved would wind down and stop. The geometry is last frame's, which
                 // is exactly right: nothing moved.
-                if (moonMode) DriftMoonWindows(dt, player.Solids, zorder);
-                else if (kevinMode) DriveKevinWindows(dt, player.Solids, zorder);
+                if (moonMode) DriftMoonWindows(dt, desktopWorld.BaseSolids, zorder);
+                else if (kevinMode) DriveKevinWindows(dt, desktopWorld.BaseSolids, zorder);
                 return;
             }
             polledWindows = zorder;
@@ -2883,7 +2184,7 @@ namespace DeskMadeline
                             if (TryToSolid(window.Handle, p, dreamBlockMode, out Solid filled))
                             {
                                 filled.LiftX = lift.X; filled.LiftY = lift.Y;
-                                (waterMode ? waters : solids).Add(filled);
+                                AddOutsideCourse(waterMode ? waters : solids, filled);
                             }
                     }
                     else
@@ -2895,7 +2196,7 @@ namespace DeskMadeline
                                 if (TryToSolid(window.Handle, p, false, out Solid piece))
                                 {
                                     piece.LiftX = lift.X; piece.LiftY = lift.Y;
-                                    solids.Add(piece);
+                                    AddOutsideCourse(solids, piece);
                                 }
                         }
                     }
@@ -2984,8 +2285,10 @@ namespace DeskMadeline
             // being dragged upwards is below where it is now, so the step that should have
             // been blocked was allowed, and she was left inside a border that had already
             // risen past her. Inside is where a solid stops holding her up.
+            SyncDesktopWorld(solids);
             player.Solids = solids;
             player.Waters = waters;
+            PrepareDesktopItems();
 
             // The window underfoot moved: she goes with it. Player.RideAlong keeps the
             // fraction that will not fit in a whole game pixel.
@@ -3289,40 +2592,6 @@ namespace DeskMadeline
             return cur;
         }
 
-        /// <summary>What each loose entity was stamped with this frame, and where.</summary>
-        /// <remarks>
-        /// Gathered on the way past so the input windows can be cut to the same shape without
-        /// working out a second time which frame of which animation is being drawn.
-        /// </remarks>
-        readonly Dictionary<object, (Bitmap Stamp, float X, float Y)> entityStamps =
-            new Dictionary<object, (Bitmap, float, float)>();
-
-        /// <summary>Cut an entity's input window down to the sprite drawn over it.</summary>
-        /// <returns>The shape applied, for the window to hold on to until the next frame.</returns>
-        byte[] ShapeEntityWindow(IntPtr window, object entity, int windowLeft, int windowTop,
-            int width, int height, int scale, byte[] mask)
-        {
-            if (!entityStamps.TryGetValue(entity, out var stamped) || stamped.Stamp == null)
-            {
-                // Held, dying or otherwise not drawn: nothing of it is on the screen, so
-                // nothing of its window should be either.
-                if (mask == null || mask.Length != 0)
-                {
-                    mask = new byte[0];
-                    Win32.SetWindowRgn(window, Win32.CreateRectRgn(0, 0, 0, 0), false);
-                }
-                return mask;
-            }
-            // The presenter centres a stamp on the rounded position; the window is placed on
-            // whole game pixels for the same reason, so this offset is exact.
-            int stampLeft = (int)Math.Round(stamped.X) - stamped.Stamp.Width / 2;
-            int stampTop = (int)Math.Round(stamped.Y) - stamped.Stamp.Height / 2;
-            HitRegion.Apply(window, stamped.Stamp,
-                new Rectangle(windowLeft / scale - stampLeft, windowTop / scale - stampTop,
-                    width, height), scale, ref mask);
-            return mask;
-        }
-
         // ================= Rendering =================
         void Render()
         {
@@ -3367,6 +2636,13 @@ namespace DeskMadeline
                 }
                 else
                 {
+                    if (player.StarFlyOutline)
+                    {
+                        DrawBody(g, bodyAnchorX - 1f, bodyAnchorY, Color.Black);
+                        DrawBody(g, bodyAnchorX + 1f, bodyAnchorY, Color.Black);
+                        DrawBody(g, bodyAnchorX, bodyAnchorY - 1f, Color.Black);
+                        DrawBody(g, bodyAnchorX, bodyAnchorY + 1f, Color.Black);
+                    }
                     // Draw hair behind the body (hair first, body on top). Which frames get
                     // any is PlayerSprite.HasHair's question, and its answer is the frame
                     // table: the sleep sheet says hair="" outright, and the wakeUp sheet she
@@ -3380,11 +2656,6 @@ namespace DeskMadeline
                     }
                     DrawBody(g, bodyAnchorX, bodyAnchorY, bodyColor);
                     DrawSweat(g, bodyAnchorX, bodyAnchorY);
-                    // Glider.Depth is -5 in vanilla, in front of Player.Depth 0.
-                    // Drawing held gliders in this layer also avoids rebuilding a
-                    // separately uploaded rotated stamp on every carry frame.
-                    DrawGliders(g, camX, camY, heldOnly: true);
-                    DrawTheos(g, camX, camY, heldOnly: true);
                 }
 
                 if (ParticlesEnabled) particles.Draw(g, camX, camY);
@@ -3396,7 +2667,6 @@ namespace DeskMadeline
             Rectangle canvasChanged = canvas.Measure();
             int left = (int)Math.Round(camX * s);
             int top = (int)Math.Round(camY * s);
-            entityStamps.Clear();
             int trailCount = Math.Min(dashTrails.Count, trailStamps.Length);
             for (int i = 0; i < trailCount; i++)
             {
@@ -3405,33 +2675,7 @@ namespace DeskMadeline
                 float opacity = 0.75f * remain * remain * remain;
                 trailStamps[i] = new TrailStamp(trail.Mask, trail.X, trail.Y, opacity);
             }
-            // TheoCrystal.Depth=100, behind Player.Depth=0 while unheld.
-            foreach (TheoCrystal theo in theos)
-            {
-                // IsDying: TheoCrystal.Die hides the sprite, leaving only the burst.
-                if (theo.IsHeld || theo.Removed || theo.IsDying || trailCount >= trailStamps.Length) continue;
-                // TheoCrystal.orig_ctor sets sprite.Scale.X = -1.
-                Bitmap stamp = Sprites.Get(theo.FrameId, true);
-                if (stamp != null)
-                {
-                    // Sprites.xml: theo_crystal Origin=(32,42), ten pixels below
-                    // the 64x64 frame center used by TrailStamp.
-                    trailStamps[trailCount++] = new TrailStamp(stamp, theo.Pos.X, theo.Pos.Y - 10f, 1f);
-                    entityStamps[theo] = (stamp, theo.Pos.X, theo.Pos.Y - 10f);
-                }
-            }
             int foregroundStart = trailCount;
-            foreach (Glider glider in gliders)
-            {
-                if (glider.IsHeld) continue;
-                if (trailCount >= trailStamps.Length) break;
-                Bitmap stamp = GetGliderStamp(glider);
-                if (stamp != null)
-                {
-                    trailStamps[trailCount++] = new TrailStamp(stamp, glider.Pos.X, glider.Pos.Y, 1f);
-                    entityStamps[glider] = (stamp, glider.Pos.X, glider.Pos.Y);
-                }
-            }
             // SlashFx.Depth is -100: in front of Glider's -5, behind Seeker's -199. It is a
             // stamp rather than part of the canvas because the canvas is anchored to her, and
             // something standing still in the world drawn into a buffer that moves with her is
@@ -3444,122 +2688,12 @@ namespace DeskMadeline
                 if (slashStamp != null)
                     trailStamps[trailCount++] = new TrailStamp(slashStamp, slash.X, slash.Y, 1f);
             }
-            foreach (Seeker seeker in seekers)
-            {
-                foreach (SeekerTrail trail in seeker.Trails)
-                {
-                    if (trailCount >= trailStamps.Length) break;
-                    trail.Stamp ??= CreateSeekerStamp(trail.FrameId, trail.Facing,
-                        trail.ScaleX, trail.ScaleY, true);
-                    float remain = 1f - trail.Age / .5f;
-                    trailStamps[trailCount++] = new TrailStamp(trail.Stamp,
-                        trail.Position.X, trail.Position.Y, .75f * remain * remain * remain);
-                }
-                if (trailCount >= trailStamps.Length) break;
-                if (seeker.ShockwaveFrameId != null && trailCount < trailStamps.Length)
-                {
-                    Bitmap shockwave = Sprites.Get(seeker.ShockwaveFrameId, false);
-                    if (shockwave != null)
-                        trailStamps[trailCount++] = new TrailStamp(shockwave, seeker.Pos.X, seeker.Pos.Y, 1f);
-                }
-                Bitmap seekerStamp = GetSeekerStamp(seeker);
-                if (seekerStamp != null && trailCount < trailStamps.Length)
-                {
-                    trailStamps[trailCount++] = new TrailStamp(seekerStamp,
-                        seeker.Pos.X + seeker.Shake.X, seeker.Pos.Y + seeker.Shake.Y, 1f);
-                    entityStamps[seeker] = (seekerStamp,
-                        seeker.Pos.X + seeker.Shake.X, seeker.Pos.Y + seeker.Shake.Y);
-                }
-            }
-            foreach (Puffer puffer in puffers)
-            {
-                if (trailCount >= trailStamps.Length) break;
-                Bitmap pufferStamp = GetPufferStamp(puffer);
-                if (pufferStamp == null) continue;
-                trailStamps[trailCount++] = new TrailStamp(pufferStamp, puffer.Pos.X, puffer.Pos.Y, 1f);
-                entityStamps[puffer] = (pufferStamp, puffer.Pos.X, puffer.Pos.Y);
-            }
-            foreach (Bumper bumper in bumpers)
-            {
-                if (trailCount >= trailStamps.Length) break;
-                Bitmap bumperStamp = GetBumperStamp(bumper);
-                if (bumperStamp == null) continue;
-                trailStamps[trailCount++] = new TrailStamp(bumperStamp, bumper.Pos.X, bumper.Pos.Y, 1f);
-                entityStamps[bumper] = (bumperStamp, bumper.Pos.X, bumper.Pos.Y);
-            }
-            seekerParticles.AppendPointStamps(trailStamps, ref trailCount, seekerParticleBitmaps);
-            burstScratch.Clear();
-            AppendPufferOverlays(trailStamps, ref trailCount, burstScratch);
-            AppendDeathBursts(1f / 60f, trailStamps, ref trailCount, burstScratch);
             if (hitboxesEnabled) AppendActorDebugStamps(ref trailCount);
-            presenter.Present(canvas, canvasChanged, left, top, trailStamps, trailCount, foregroundStart);
-            // Present uploads what it was given, so the burst frames can go now.
-            foreach (Bitmap burst in burstScratch) burst.Dispose();
-            burstScratch.Clear();
-
-            // The entity windows are placed on whole game pixels rather than at the precision
-            // their positions carry, so that they line up with the sprite the presenter draws
-            // at Math.Round(pos) -- which is what makes the shapes below fit them exactly.
-            lock (gliderWindowLock)
-            {
-                foreach (var pair in gliderWindows)
-                {
-                    if (!pair.Value.IsHandleCreated) continue;
-                    int jellyLeft = ((int)Math.Round(pair.Key.Pos.X) - 10) * s;
-                    int jellyTop = ((int)Math.Round(pair.Key.Pos.Y) - 16) * s;
-                    PlaceWindow(pair.Value.Handle, jellyLeft, jellyTop, 20 * s, 22 * s);
-                    pair.Value.HitMask = ShapeEntityWindow(pair.Value.Handle, pair.Key,
-                        jellyLeft, jellyTop, 20, 22, s, pair.Value.HitMask);
-                }
-            }
-            lock (seekerWindowLock)
-            {
-                foreach (var pair in seekerWindows)
-                {
-                    if (!pair.Value.IsHandleCreated) continue;
-                    int seekerLeft = ((int)Math.Round(pair.Key.Pos.X) - 16) * s;
-                    int seekerTop = ((int)Math.Round(pair.Key.Pos.Y) - 16) * s;
-                    PlaceWindow(pair.Value.Handle, seekerLeft, seekerTop, 32 * s, 32 * s);
-                    pair.Value.HitMask = ShapeEntityWindow(pair.Value.Handle, pair.Key,
-                        seekerLeft, seekerTop, 32, 32, s, pair.Value.HitMask);
-                }
-            }
-            lock (pufferWindowLock)
-            {
-                foreach (var pair in pufferWindows)
-                {
-                    if (!pair.Value.IsHandleCreated) continue;
-                    int pufferLeft = ((int)Math.Round(pair.Key.Pos.X) - 12) * s;
-                    int pufferTop = ((int)Math.Round(pair.Key.Pos.Y) - 12) * s;
-                    PlaceWindow(pair.Value.Handle, pufferLeft, pufferTop, 24 * s, 24 * s);
-                    pair.Value.HitMask = ShapeEntityWindow(pair.Value.Handle, pair.Key,
-                        pufferLeft, pufferTop, 24, 24, s, pair.Value.HitMask);
-                }
-            }
-            lock (bumperWindowLock)
-            {
-                foreach (var pair in bumperWindows)
-                {
-                    if (!pair.Value.IsHandleCreated) continue;
-                    int bumperLeft = ((int)Math.Round(pair.Key.Pos.X) - 16) * s;
-                    int bumperTop = ((int)Math.Round(pair.Key.Pos.Y) - 16) * s;
-                    PlaceWindow(pair.Value.Handle, bumperLeft, bumperTop, 32 * s, 32 * s);
-                    pair.Value.HitMask = ShapeEntityWindow(pair.Value.Handle, pair.Key,
-                        bumperLeft, bumperTop, 32, 32, s, pair.Value.HitMask);
-                }
-            }
-            lock (theoWindowLock)
-            {
-                foreach (var pair in theoWindows)
-                {
-                    if (!pair.Value.IsHandleCreated) continue;
-                    int theoLeft = ((int)Math.Round(pair.Key.Pos.X) - 8) * s;
-                    int theoTop = ((int)Math.Round(pair.Key.Pos.Y) - 16) * s;
-                    PlaceWindow(pair.Value.Handle, theoLeft, theoTop, 16 * s, 22 * s);
-                    pair.Value.HitMask = ShapeEntityWindow(pair.Value.Handle, pair.Key,
-                        theoLeft, theoTop, 16, 22, s, pair.Value.HitMask);
-                }
-            }
+            BuildDesktopLayers(s);
+            presenter.Present(canvas, canvasChanged, left, top, trailStamps, trailCount, foregroundStart,
+                renderDesktopLayers, desktopItems?.HeartPickupForeground == true);
+            FinalizeDesktopRenderFrame();
+            SyncDesktopItemWindows(s);
 
             // Only this tiny invisible input HWND moves. Rendering belongs to the fixed
             // click-through composition host, so window movement cannot shake pixels.
@@ -3643,48 +2777,6 @@ namespace DeskMadeline
             return stamp;
         }
 
-        void DrawGliders(Graphics g, float camX, float camY, bool heldOnly = false)
-        {
-            foreach (Glider glider in gliders)
-            {
-                if (heldOnly && !glider.IsHeld) continue;
-                Bitmap frame = Sprites.Get(glider.FrameId, false);
-                if (frame == null) continue;
-                var state = g.Save();
-                g.TranslateTransform(SnapPx(glider.Pos.X - camX), SnapPx(glider.Pos.Y - camY));
-                g.RotateTransform(glider.Rotation * 180f / (float)Math.PI);
-                float w = 48f * glider.ScaleX, h = 48f * glider.ScaleY;
-                // Vanilla Sprites.xml: <Justify x="0.5" y="0.58"/>.
-                // Rotation and scale are around that origin, not the frame center.
-                float x = -24f * glider.ScaleX;
-                float y = -27.84f * glider.ScaleY;
-                // Glider.Render calls DrawSimpleOutline before drawing the sprite.
-                Sprites.DrawSilhouette(g, frame, Color.Black, x - 1f, y, w, h);
-                Sprites.DrawSilhouette(g, frame, Color.Black, x + 1f, y, w, h);
-                Sprites.DrawSilhouette(g, frame, Color.Black, x, y - 1f, w, h);
-                Sprites.DrawSilhouette(g, frame, Color.Black, x, y + 1f, w, h);
-                g.DrawImage(frame, x, y, w, h);
-                g.Restore(state);
-            }
-        }
-
-        void DrawTheos(Graphics g, float camX, float camY, bool heldOnly = false)
-        {
-            foreach (TheoCrystal theo in theos)
-            {
-                if (theo.Removed) continue;
-                // A breaking crystal is a burst rather than a sprite, and the burst is a stamp:
-                // see AppendDeathBursts, which puts it in the world rather than on the canvas.
-                if (theo.IsDying) continue;
-                if (heldOnly && !theo.IsHeld) continue;
-                Bitmap frame = Sprites.Get(theo.FrameId, true);
-                if (frame == null) continue;
-                // Sprites.xml: <Origin x="32" y="42"/>.
-                g.DrawImage(frame, SnapPx(theo.Pos.X - camX) - 32f,
-                    SnapPx(theo.Pos.Y - camY) - 42f, 64f, 64f);
-            }
-        }
-
         void DrawPreDeath(Graphics g, float camX, float camY)
         {
             float dx = player.DeathBodyPosition.X - player.Pos.X;
@@ -3701,317 +2793,6 @@ namespace DeskMadeline
             g.ScaleTransform(player.DeathBodyScale, player.DeathBodyScale);
             g.DrawImage(frame, -16f, -32f, 32f, 32f);
             g.Restore(state);
-        }
-
-        /// <summary>A burst left behind by something that is already gone.</summary>
-        /// <remarks>
-        /// Vanilla adds the DeathEffect to an entity of its own and removes the seeker at once,
-        /// so nothing of it is left to be collided with while the burst plays. The same here,
-        /// and for the same reason: a seeker that lingered for the duration of its own death
-        /// would still be solid, still dangerous, and still in the way.
-        ///
-        /// They are drawn as stamps rather than onto the canvas because the canvas is a
-        /// thousand pixels wide and anchored to Madeline, and a seeker crushed at the far end
-        /// of the desktop is a long way outside it. Her own death effect stays on the canvas,
-        /// the canvas being centred on her by definition.
-        /// </remarks>
-        sealed class DeathBurst
-        {
-            public PointF Pos;
-            public Color Colour;
-            public float Age;
-        }
-
-        readonly List<DeathBurst> deathBursts = new List<DeathBurst>();
-        const float DeathBurstDuration = 0.834f;    // DeathEffect.Duration
-
-        void AddDeathBurst(PointF pos, Color colour)
-            => deathBursts.Add(new DeathBurst { Pos = pos, Colour = colour });
-
-        /// <summary>Age the bursts, and hand each one to the presenter as its own stamp.</summary>
-        void AppendDeathBursts(float dt, TrailStamp[] stamps, ref int count, List<Bitmap> scratch)
-        {
-            for (int i = deathBursts.Count - 1; i >= 0; i--)
-            {
-                deathBursts[i].Age += dt;
-                if (deathBursts[i].Age >= DeathBurstDuration) deathBursts.RemoveAt(i);
-            }
-            foreach (DeathBurst burst in deathBursts)
-            {
-                if (count >= stamps.Length) break;
-                Bitmap bitmap = MakeBurst(burst.Colour, Math.Min(1f, burst.Age / DeathBurstDuration),
-                    burst.Pos);
-                stamps[count++] = new TrailStamp(bitmap, burst.Pos.X, burst.Pos.Y, 1f);
-                scratch.Add(bitmap);
-            }
-            // The crystal keeps its own burst, vanilla leaving it alive with its sprite hidden
-            // rather than removing it, but it is drawn the same way and for the same reason.
-            foreach (TheoCrystal theo in theos)
-            {
-                if (!theo.IsDying || count >= stamps.Length) continue;
-                Bitmap bitmap = MakeBurst(Color.ForestGreen, theo.DeathPercent, theo.DeathPosition);
-                stamps[count++] = new TrailStamp(bitmap, theo.DeathPosition.X, theo.DeathPosition.Y, 1f);
-                scratch.Add(bitmap);
-            }
-        }
-
-        /// <summary>One frame of a burst, on a canvas of its own to be stamped into the world.</summary>
-        Bitmap MakeBurst(Color colour, float percent, PointF at)
-        {
-            var bitmap = new Bitmap(DeathBurstSize, DeathBurstSize, PixelFormat.Format32bppPArgb);
-            using (var g = Graphics.FromImage(bitmap))
-            {
-                g.InterpolationMode = InterpolationMode.NearestNeighbor;
-                g.PixelOffsetMode = PixelOffsetMode.Half;
-                g.SmoothingMode = SmoothingMode.None;
-                // Centred by putting the camera half a stamp up and to the left of it.
-                DrawDeathEffect(g, at.X - DeathBurstSize / 2f, at.Y - DeathBurstSize / 2f,
-                    at, colour, percent);
-            }
-            return bitmap;
-        }
-
-        /// <summary>Wide enough for the burst at full spread: radius 24 plus a 10px blob.</summary>
-        const int DeathBurstSize = 64;
-        readonly List<Bitmap> burstScratch = new List<Bitmap>();
-
-        Bitmap GetGliderStamp(Glider glider)
-        {
-            Bitmap frame = Sprites.Get(glider.FrameId, false);
-            if (frame == null) return null;
-            int rotation = (int)Math.Round(glider.Rotation * 180f / Math.PI);
-            int scaleX = (int)Math.Round(glider.ScaleX * 100f);
-            int scaleY = (int)Math.Round(glider.ScaleY * 100f);
-            if (gliderStampCache.TryGetValue(glider, out var cached) &&
-                cached.FrameId == glider.FrameId && cached.Rotation == rotation &&
-                cached.ScaleX == scaleX && cached.ScaleY == scaleY)
-                return cached.Bitmap;
-
-            var bitmap = new Bitmap(64, 64, PixelFormat.Format32bppPArgb);
-            using (var g = Graphics.FromImage(bitmap))
-            {
-                g.InterpolationMode = InterpolationMode.NearestNeighbor;
-                g.PixelOffsetMode = PixelOffsetMode.Half;
-                g.SmoothingMode = SmoothingMode.None;
-                var state = g.Save();
-                g.TranslateTransform(32f, 32f);
-                g.RotateTransform(rotation);
-                float w = 48f * glider.ScaleX, h = 48f * glider.ScaleY;
-                float x = -24f * glider.ScaleX;
-                float y = -27.84f * glider.ScaleY;
-                Sprites.DrawSilhouette(g, frame, Color.Black, x - 1f, y, w, h);
-                Sprites.DrawSilhouette(g, frame, Color.Black, x + 1f, y, w, h);
-                Sprites.DrawSilhouette(g, frame, Color.Black, x, y - 1f, w, h);
-                Sprites.DrawSilhouette(g, frame, Color.Black, x, y + 1f, w, h);
-                g.DrawImage(frame, x, y, w, h);
-                g.Restore(state);
-            }
-            if (cached == null)
-            {
-                cached = new GliderStampCache();
-                gliderStampCache[glider] = cached;
-            }
-            // The presenter has already uploaded the previous frame on the prior
-            // Present. It no longer needs the CPU bitmap after this replacement.
-            cached.Bitmap?.Dispose();
-            cached.FrameId = glider.FrameId;
-            cached.Rotation = rotation;
-            cached.ScaleX = scaleX;
-            cached.ScaleY = scaleY;
-            cached.Bitmap = bitmap;
-            return bitmap;
-        }
-
-        /// <summary>Everything above the sprite an alerted puffer draws: its arc, and its eye.</summary>
-        /// <remarks>
-        /// Not part of the stamp above, and not cached: the arc shimmers, bends towards her and
-        /// fades with how near she is, so it is different on every frame there is. It is built
-        /// and thrown away like a death burst, which is drawn the same way for the same reason.
-        /// </remarks>
-        void AppendPufferOverlays(TrailStamp[] stamps, ref int count, List<Bitmap> scratch)
-        {
-            foreach (Puffer puffer in puffers)
-            {
-                if (count >= stamps.Length) break;
-                int marks = puffer.AggroArc(pufferArcAt, pufferArcIn, pufferArcAlpha);
-                bool eye = puffer.HasEye;
-                if (marks == 0 && !eye) continue;
-
-                var bitmap = new Bitmap(128, 128, PixelFormat.Format32bppPArgb);
-                // Everything lands on the world's own pixel grid, the way the game's
-                // rasterizer lands it: floored in world space, and only then moved into the
-                // stamp by the same rounded anchor the presenter hangs the stamp on. Flooring
-                // against the fractional position instead put that fraction into the sum twice
-                // with different roundings, and every mark slid a pixel to and fro as the fish
-                // wandered -- a boil of white specks where the game shows a nearly still arc.
-                int anchorX = (int)Math.Round(puffer.Pos.X), anchorY = (int)Math.Round(puffer.Pos.Y);
-                using (var g = Graphics.FromImage(bitmap))
-                {
-                    g.SmoothingMode = SmoothingMode.None;
-                    g.PixelOffsetMode = PixelOffsetMode.Half;
-                    for (int i = 0; i < marks; i++)
-                    {
-                        float x = (float)Math.Floor(pufferArcAt[i].X) - anchorX + 64f;
-                        float y = (float)Math.Floor(pufferArcAt[i].Y) - anchorY + 64f;
-                        int alpha = (int)Math.Round(Math.Clamp(pufferArcAlpha[i], 0f, 1f) * 255f);
-                        if (alpha <= 0) continue;
-                        using var brush = new SolidBrush(Color.FromArgb(alpha, Color.White));
-                        if (pufferArcIn[i].IsEmpty) g.FillRectangle(brush, x, y, 1f, 1f);
-                        else
-                        {
-                            using var pen = new Pen(brush.Color);
-                            g.DrawLine(pen, x, y, x - pufferArcIn[i].X, y - pufferArcIn[i].Y);
-                        }
-                    }
-                    if (eye)
-                    {
-                        PointF at = puffer.Eye;
-                        using var black = new SolidBrush(Color.Black);
-                        g.FillRectangle(black,
-                            (float)Math.Floor(at.X) - anchorX + 64f,
-                            (float)Math.Floor(at.Y) - anchorY + 64f, 1f, 1f);
-                    }
-                }
-                stamps[count++] = new TrailStamp(bitmap, puffer.Pos.X, puffer.Pos.Y, 1f);
-                scratch.Add(bitmap);
-            }
-        }
-
-        readonly PointF[] pufferArcAt = new PointF[28];
-        readonly PointF[] pufferArcIn = new PointF[28];
-        readonly float[] pufferArcAlpha = new float[28];
-
-        /// <summary>The four ways an outline is offset, and the matrix that blacks a sprite out.</summary>
-        static readonly Point[] OutlineSteps =
-            { new Point(-1, 0), new Point(0, -1), new Point(1, 0), new Point(0, 1) };
-
-        static readonly ColorMatrix BlackenSprite = new ColorMatrix(new[]
-        {
-            new[] { 0f, 0f, 0f, 0f, 0f },
-            new[] { 0f, 0f, 0f, 0f, 0f },
-            new[] { 0f, 0f, 0f, 0f, 0f },
-            new[] { 0f, 0f, 0f, 1f, 0f },
-            new[] { 0f, 0f, 0f, 0f, 1f },
-        });
-
-        /// <summary>
-        /// The puffer's frame: centred, and carrying the squash of a bounce and the turn
-        /// of its wobble, which are Sprite.Scale and Sprite.Rotation in the game.
-        /// </summary>
-        Bitmap GetPufferStamp(Puffer puffer)
-        {
-            string frameId = puffer.FrameId;
-            PointF scale = puffer.Scale;
-            int sx = (int)Math.Round(scale.X * puffer.Facing * 100f);
-            int sy = (int)Math.Round(scale.Y * 100f);
-            int turn = (int)Math.Round(puffer.Rotation * 180f / Math.PI);
-            bool outlined = puffer.Outlined;
-            string key = frameId + (outlined ? "+" : "");
-            if (pufferStampCache.TryGetValue(puffer, out GliderStampCache cached) &&
-                cached.FrameId == key && cached.ScaleX == sx && cached.ScaleY == sy &&
-                cached.Rotation == turn) return cached.Bitmap;
-            Bitmap frame = Sprites.Get(frameId, puffer.Facing < 0);
-            Bitmap bitmap = null;
-            if (frame != null)
-            {
-                bitmap = new Bitmap(128, 128, PixelFormat.Format32bppPArgb);
-                using var g = Graphics.FromImage(bitmap);
-                g.InterpolationMode = InterpolationMode.NearestNeighbor;
-                g.PixelOffsetMode = PixelOffsetMode.Half;
-                bool plain = turn == 0 && sx == 100 * (puffer.Facing < 0 ? -1 : 1) && sy == 100;
-                if (plain) g.TranslateTransform(64f, 64f);
-                else
-                {
-                    g.TranslateTransform(64f, 64f);
-                    g.RotateTransform(turn);
-                    g.ScaleTransform(Math.Abs(scale.X), Math.Abs(scale.Y));
-                }
-                float ox = -frame.Width / 2f, oy = -frame.Height / 2f;
-                // GraphicsComponent.DrawSimpleOutline: the same sprite in black, a pixel
-                // out in each of the four directions, and then the sprite over the top.
-                if (outlined)
-                {
-                    using var black = new ImageAttributes();
-                    black.SetColorMatrix(BlackenSprite);
-                    var whole = new Rectangle(0, 0, frame.Width, frame.Height);
-                    foreach (Point step in OutlineSteps)
-                        g.DrawImage(frame,
-                            new Rectangle((int)ox + step.X, (int)oy + step.Y,
-                                frame.Width, frame.Height),
-                            0, 0, frame.Width, frame.Height, GraphicsUnit.Pixel, black);
-                }
-                g.DrawImage(frame, ox, oy, frame.Width, frame.Height);
-            }
-            cached ??= new GliderStampCache();
-            cached.Bitmap?.Dispose();
-            cached.FrameId = key; cached.ScaleX = sx; cached.ScaleY = sy;
-            cached.Rotation = turn; cached.Bitmap = bitmap;
-            pufferStampCache[puffer] = cached;
-            return bitmap;
-        }
-
-        /// <summary>
-        /// The bumper's frame, centred: its sprite is a <Center/> in the game's own definition,
-        /// so the 64x64 frame hangs half either side of where it is.
-        /// </summary>
-        Bitmap GetBumperStamp(Bumper bumper)
-        {
-            string frameId = bumper.FrameId;
-            if (bumperStampCache.TryGetValue(bumper, out GliderStampCache cached) &&
-                cached.FrameId == frameId) return cached.Bitmap;
-            Bitmap frame = Sprites.Get(frameId, false);
-            Bitmap bitmap = null;
-            if (frame != null)
-            {
-                bitmap = new Bitmap(128, 128, PixelFormat.Format32bppPArgb);
-                using var g = Graphics.FromImage(bitmap);
-                g.InterpolationMode = InterpolationMode.NearestNeighbor;
-                g.PixelOffsetMode = PixelOffsetMode.Half;
-                g.DrawImage(frame, 64f - frame.Width / 2f, 64f - frame.Height / 2f,
-                    frame.Width, frame.Height);
-            }
-            cached ??= new GliderStampCache();
-            cached.Bitmap?.Dispose();
-            cached.FrameId = frameId;
-            cached.Bitmap = bitmap;
-            bumperStampCache[bumper] = cached;
-            return bitmap;
-        }
-
-        Bitmap GetSeekerStamp(Seeker seeker)
-        {
-            string frameId = seeker.FrameId;
-            int sx = (int)Math.Round(seeker.RenderScaleX * 100f);
-            int sy = (int)Math.Round(seeker.RenderScaleY * 100f);
-            int facing = seeker.SpriteFacing;
-            if (seekerStampCache.TryGetValue(seeker, out GliderStampCache cached) &&
-                cached.FrameId == frameId && cached.ScaleX == sx && cached.ScaleY == sy &&
-                cached.Rotation == facing) return cached.Bitmap;
-            Bitmap bitmap = CreateSeekerStamp(frameId, facing, seeker.RenderScaleX, seeker.RenderScaleY, false);
-            cached ??= new GliderStampCache();
-            cached.Bitmap?.Dispose();
-            cached.FrameId = frameId; cached.ScaleX = sx; cached.ScaleY = sy;
-            cached.Rotation = facing; cached.Bitmap = bitmap;
-            seekerStampCache[seeker] = cached;
-            return bitmap;
-        }
-
-        static Bitmap CreateSeekerStamp(string frameId, int facing, float scaleX, float scaleY, bool trail)
-        {
-            Bitmap frame = Sprites.Get(frameId, facing < 0);
-            if (frame == null) return null;
-            var bitmap = new Bitmap(128, 128, PixelFormat.Format32bppPArgb);
-            using (var g = Graphics.FromImage(bitmap))
-            {
-                g.InterpolationMode = InterpolationMode.NearestNeighbor;
-                g.PixelOffsetMode = PixelOffsetMode.Half;
-                g.SmoothingMode = SmoothingMode.None;
-                float w = frame.Width * scaleX, h = frame.Height * scaleY;
-                float x = 64f - w / 2f, y = 64f - h / 2f;
-                if (trail) Sprites.DrawSilhouette(g, frame, Seeker.TrailColor, x, y, w, h);
-                else g.DrawImage(frame, x, y, w, h);
-            }
-            return bitmap;
         }
 
         /// <summary>
@@ -4047,15 +2828,17 @@ namespace DeskMadeline
                 float left = flip ? anchorX - (frame.Width - origin.X) * sx : anchorX - origin.X * sx;
                 float x = SnapPx(left), y = SnapPx(anchorY - origin.Y * sy);
                 float w = SnapPx(frame.Width * sx), h = SnapPx(frame.Height * sy);
+                Color effectiveBody = bodyColor.ToArgb() == Color.White.ToArgb() && player.State == Player.StStarFly
+                    ? player.StarFlySpriteColor : bodyColor;
                 // SpriteRenderHook_ColorGrade: the frame through the grade, and MixHair's tint of
                 // the mask colour when TintMaskWithHair is on.
                 Bitmap grade = skin?.CurrentGrade == null ? null : Sprites.Get(skin.CurrentGrade, false);
                 Color? mix = skin?.Character.TintMaskWithHair == true
-                    ? (player.HairColor.ToArgb() != bodyColor.ToArgb() ? player.HairColor : Color.White)
+                    ? (player.HairColor.ToArgb() != effectiveBody.ToArgb() ? player.HairColor : Color.White)
                     : (Color?)null;
                 bool after = skin?.Character.ColorGradingAfterColored == true && grade != null;
-                frame = SmhShader.Apply(frame, grade, after, bodyColor, mix, skin?.Character.MaskMode ?? 0);
-                Color tint = after ? Color.White : bodyColor;
+                frame = SmhShader.Apply(frame, grade, after, effectiveBody, mix, skin?.Character.MaskMode ?? 0);
+                Color tint = after ? Color.White : effectiveBody;
                 if (tint.ToArgb() != Color.White.ToArgb())
                     Sprites.DrawTinted(g, frame, tint, x, y, w, h);
                 else
@@ -4067,6 +2850,12 @@ namespace DeskMadeline
                     Bitmap paintedHair = Sprites.BakedHairMask(player.CurrentFrameId, flip);
                     if (paintedHair != null)
                         Sprites.DrawTinted(g, paintedHair, player.HairColor, x, y, w, h);
+                }
+                if (bodyColor.ToArgb() == Color.White.ToArgb() && player.AnimId == "startStarFly" &&
+                    Sprites.Get(FormattableString.Invariant($"startStarFlyWhite{player.Sprite.CurrentAnimationFrame:00}"), flip) is Bitmap white)
+                {
+                    float alpha = player.Sprite.CurrentAnimationFrame / (float)Math.Max(1, player.Sprite.CurrentAnimationTotalFrames);
+                    Sprites.DrawTinted(g, white, Player.StarFlyGold, x, y, w, h, alpha);
                 }
             }
         }
@@ -4374,6 +3163,13 @@ namespace DeskMadeline
             List<Solid> allSolids = player.Solids;
             foreach (var solid in allSolids)
                 DrawSolidHitbox(g, allSolids, solid, camX, camY, solidBrush);
+            if (player.JumpThrus != null && player.JumpThrus.Count > 0)
+            {
+                using var jumpThruBrush = new SolidBrush(Color.Yellow);
+                foreach (var jumpThru in player.JumpThrus)
+                    DrawHollowRect(g, jumpThru.L - camX, jumpThru.T - camY,
+                        jumpThru.R - jumpThru.L, jumpThru.B - jumpThru.T, jumpThruBrush);
+            }
             float playerHeight = player.Ducking ? 6f : 11f;
             using var playerBrush = new SolidBrush(Color.Lime);
             DrawHollowRect(g, player.Pos.X - 4f - camX, player.Pos.Y - playerHeight - camY,
@@ -4383,10 +3179,11 @@ namespace DeskMadeline
 
         void DrawSeekerPaths(Graphics g, float camX, float camY)
         {
+            if (desktopItems == null) return;
             using var pathPen = new Pen(Color.Red, 1f);
             using var pathBrush = new SolidBrush(Color.Red);
             using var endpointBrush = new SolidBrush(Color.Green);
-            foreach (Seeker seeker in seekers)
+            foreach (Seeker seeker in desktopItems.Seekers)
             {
                 if (!seeker.DebugPathAttempted) continue;
                 IReadOnlyList<PointF> path = seeker.DebugPath;
@@ -4420,21 +3217,22 @@ namespace DeskMadeline
 
         void AppendActorDebugStamps(ref int trailCount)
         {
+            if (desktopItems == null) return;
             gliderDebugStamp ??= CreateHoldableDebugStamp(glider: true);
             theoDebugStamp ??= CreateHoldableDebugStamp(glider: false);
-            foreach (Glider glider in gliders)
+            foreach (Glider glider in desktopItems.Gliders)
             {
                 if (trailCount >= trailStamps.Length) return;
                 trailStamps[trailCount++] = new TrailStamp(gliderDebugStamp,
                     glider.Pos.X, glider.Pos.Y, 1f);
             }
-            foreach (TheoCrystal theo in theos)
+            foreach (TheoCrystal theo in desktopItems.Theos)
             {
                 if (theo.Removed || trailCount >= trailStamps.Length) continue;
                 trailStamps[trailCount++] = new TrailStamp(theoDebugStamp,
                     theo.Pos.X, theo.Pos.Y, 1f);
             }
-            foreach (Seeker seeker in seekers)
+            foreach (Seeker seeker in desktopItems.Seekers)
             {
                 if (trailCount >= trailStamps.Length) return;
                 int variant = seeker.State == Seeker.StAttack && seeker.Speed.X > 0f ? 1 :
@@ -4607,53 +3405,39 @@ namespace DeskMadeline
             => Sprites.DrawTinted(g, tex, c, x, y, w, h, alpha);
 
         // ================= Mouse drag =================
+        bool madelinePointerDown;
+
         protected override void WndProc(ref Message m)
         {
             const int WM_LBUTTONDOWN = 0x0201;
             const int WM_MOUSEMOVE = 0x0200;
             const int WM_LBUTTONUP = 0x0202;
             const int WM_RBUTTONUP = 0x0205;
+            const int WM_CAPTURECHANGED = 0x0215;
 
             switch (m.Msg)
             {
                 case WM_LBUTTONDOWN:
                     // Normally removing WS_EX_NOACTIVATE already activates on mouse-down; explicit
                     // Activate also covers odd activation behavior from some layered windows / window managers.
-                    Activate();
-                    dragging = true;
-                    player.BeingDragged = true;
-                    var feet = new Point((int)(player.Pos.X * GameScale), (int)(player.Pos.Y * GameScale));
-                    dragGrabOffset = new Point(feet.X - Cursor.Position.X, feet.Y - Cursor.Position.Y);
-                    lastCursor = Cursor.Position;
-                    cursorVel = new PointF(0, 0);
+                    madelinePointerDown = true;
+                    HandleMadelineMouseDown();
                     break;
                 case WM_MOUSEMOVE:
-                    if (dragging)
-                    {
-                        var cur = Cursor.Position;
-                        float dt = 1f / 60f;
-                        cursorVel = new PointF(
-                            cursorVel.X * 0.7f + (cur.X - lastCursor.X) / dt * 0.3f,
-                            cursorVel.Y * 0.7f + (cur.Y - lastCursor.Y) / dt * 0.3f);
-                        lastCursor = cur;
-                        // Whole game pixels only: the physics grid the climb checks rely on.
-                        player.Pos = new PointF(
-                            ToGamePixels(cur.X + dragGrabOffset.X),
-                            ToGamePixels(cur.Y + dragGrabOffset.Y));
-                    }
+                    if (madelinePointerDown) HandleMadelineMouseMove();
                     break;
                 case WM_LBUTTONUP:
-                    if (dragging)
+                    if (madelinePointerDown)
                     {
-                        dragging = false;
-                        player.BeingDragged = false;
-                        // Throw: inherit mouse velocity (convert to game units, clamp)
-                        float vx = cursorVel.X / GameScale * 0.6f;
-                        float vy = cursorVel.Y / GameScale * 0.6f;
-                        float len = (float)Math.Sqrt(vx * vx + vy * vy);
-                        if (len > 400) { vx = vx / len * 400; vy = vy / len * 400; }
-                        if (len > 30) player.Speed = new PointF(vx, vy);
-                        else player.Speed = new PointF(0, 0);
+                        madelinePointerDown = false;
+                        HandleMadelineMouseUp(cancel: false);
+                    }
+                    break;
+                case WM_CAPTURECHANGED:
+                    if (madelinePointerDown)
+                    {
+                        madelinePointerDown = false;
+                        HandleMadelineMouseUp(cancel: true);
                     }
                     break;
                 case WM_RBUTTONUP:
@@ -4673,6 +3457,9 @@ namespace DeskMadeline
             settings.PadInputEnabled = PadInputEnabled;
             settings.InputWhenUnfocused = InputWhenUnfocused;
             settings.IdleAutonomy = IdleAutonomyEnabled;
+            settings.ShowExpressions = showExpressions;
+            settings.BadelineCount = badelineCount;
+            settings.RumbleMode = rumbleMode;
             settings.AlwaysOnTop = AlwaysOnTop;
             settings.ParticlesEnabled = ParticlesEnabled;
             settings.FreezeFramesEnabled = player.FreezeFramesEnabled;
@@ -4853,6 +3640,7 @@ namespace DeskMadeline
             {
                 tray.Text = Loc.T("App.Name");
                 RebuildFlyout();
+                RebuildItemPaletteIfOpen();
             }));
         }
 
@@ -4979,23 +3767,23 @@ namespace DeskMadeline
         /// </remarks>
         void SnapEntitiesIntoView()
         {
-            if (introWakeUp || monitorGameBounds.Count == 0) return;
+            if (introWakeUp || monitorGameBounds.Count == 0 || desktopItems == null) return;
 
-            foreach (TheoCrystal theo in theos)
+            foreach (TheoCrystal theo in desktopItems.Theos)
             {
                 if (theo.Removed || theo.IsHeld || theo.BeingDragged || theo.IsDying) continue;
                 PointF onView = ClampIntoDisplays(theo.Pos, TheoCrystal.HalfWidth,
                     TheoCrystal.ColliderHeight, 0f, monitorGameBounds, edgeWrapMode);
                 if (onView != theo.Pos) theo.SnapIntoView(onView);
             }
-            foreach (Glider glider in gliders)
+            foreach (Glider glider in desktopItems.Gliders)
             {
                 if (glider.IsHeld || glider.BeingDragged) continue;
                 PointF onView = ClampIntoDisplays(glider.Pos, Glider.HalfWidth,
                     Glider.ColliderHeight, 0f, monitorGameBounds, edgeWrapMode);
                 if (onView != glider.Pos) glider.SnapIntoView(onView);
             }
-            foreach (Seeker seeker in seekers)
+            foreach (Seeker seeker in desktopItems.Seekers)
             {
                 if (seeker.Removed || seeker.BeingDragged) continue;
                 // The seeker's 6x6 collider is centred on its position, not hung below it.
@@ -5075,14 +3863,27 @@ namespace DeskMadeline
         // Reset: appear at top-center of the current screen, then free-fall
         void ResetPosition()
         {
+            if (loopThread != null && running && Thread.CurrentThread != loopThread)
+            {
+                EnqueueDesktopAction(ResetPositionCore);
+                return;
+            }
+            ResetPositionCore();
+        }
+
+        void ResetPositionCore()
+        {
             // Clamp into the virtual screen first (prevents wrong monitor pick when coords overflow during infinite fall)
             var vs = SystemInformation.VirtualScreen;
             float px = Math.Max(vs.Left, Math.Min(player.Pos.X * GameScale, vs.Right - 1f));
             float py = Math.Max(vs.Top, Math.Min(player.Pos.Y * GameScale, vs.Bottom - 1f));
             var sc = Screen.FromPoint(new Point((int)px, (int)py));
             var wa = sc.WorkingArea;
+            ResetDesktopFeaturesForReset();
             player.ResetTo(new PointF(ToGamePixels((wa.Left + wa.Right) / 2), ToGamePixels(wa.Top) + 5));
+            player.SoundEvents.Clear();
             dragging = false;
+            desktopDragActive = false;
             if (introWakeUp)
             {
                 introWakeUp = false;
@@ -5112,6 +3913,7 @@ namespace DeskMadeline
             // desk untidied. After the join, so the loop cannot drift them again afterwards.
             moonWindows.Restore();
             kevinWindows.Restore();
+            DisposeDesktopFeatures();
             soundEffects.Dispose();
             tray.Visible = false;
             tray.Dispose();
@@ -5120,43 +3922,6 @@ namespace DeskMadeline
             presenter?.Dispose();
             foreach (var trail in dashTrails) trail.Mask?.Dispose();
             dashTrails.Clear();
-            lock (gliderWindowLock)
-            {
-                foreach (var window in gliderWindows.Values) window.Dispose();
-                gliderWindows.Clear();
-            }
-            lock (theoWindowLock)
-            {
-                foreach (var window in theoWindows.Values) window.Dispose();
-                theoWindows.Clear();
-            }
-            foreach (var cached in gliderStampCache.Values) cached.Bitmap?.Dispose();
-            gliderStampCache.Clear();
-            lock (seekerWindowLock)
-            {
-                foreach (var window in seekerWindows.Values) window.Dispose();
-                seekerWindows.Clear();
-            }
-            lock (bumperWindowLock)
-            {
-                foreach (var window in bumperWindows.Values) window.Dispose();
-                bumperWindows.Clear();
-            }
-            lock (pufferWindowLock)
-            {
-                foreach (var window in pufferWindows.Values) window.Dispose();
-                pufferWindows.Clear();
-            }
-            foreach (var cached in pufferStampCache.Values) cached.Bitmap?.Dispose();
-            pufferStampCache.Clear();
-            foreach (var cached in bumperStampCache.Values) cached.Bitmap?.Dispose();
-            bumperStampCache.Clear();
-            foreach (var cached in seekerStampCache.Values) cached.Bitmap?.Dispose();
-            seekerStampCache.Clear();
-            foreach (Seeker seeker in seekers)
-                foreach (SeekerTrail trail in seeker.Trails) trail.Stamp?.Dispose();
-            foreach (Bitmap bitmap in seekerParticleBitmaps.Values) bitmap.Dispose();
-            seekerParticleBitmaps.Clear();
             gliderDebugStamp?.Dispose();
             theoDebugStamp?.Dispose();
             foreach (Bitmap bitmap in seekerDebugStamps) bitmap?.Dispose();

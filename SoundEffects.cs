@@ -11,6 +11,8 @@ namespace DeskMadeline
     /// </summary>
     internal sealed class SoundEffects : IDisposable
     {
+        internal const string ChaseMusicEvent = "event:/music/lvl2/chase";
+
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate int StudioSystemCreate(out IntPtr system, uint headerVersion);
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -18,13 +20,13 @@ namespace DeskMadeline
             uint coreFlags, IntPtr extraDriverData);
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate int StudioSystemLoadBankFile(IntPtr system,
-            [MarshalAs(UnmanagedType.LPStr)] string fileName, uint flags, out IntPtr bank);
+            [MarshalAs(UnmanagedType.LPUTF8Str)] string fileName, uint flags, out IntPtr bank);
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate int StudioSystemGetEvent(IntPtr system,
-            [MarshalAs(UnmanagedType.LPStr)] string path, out IntPtr description);
+            [MarshalAs(UnmanagedType.LPUTF8Str)] string path, out IntPtr description);
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate int StudioSystemGetBus(IntPtr system,
-            [MarshalAs(UnmanagedType.LPStr)] string path, out IntPtr bus);
+            [MarshalAs(UnmanagedType.LPUTF8Str)] string path, out IntPtr bus);
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate int StudioSystemUpdate(IntPtr system);
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -39,7 +41,7 @@ namespace DeskMadeline
         delegate int EventInstanceRelease(IntPtr instance);
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate int EventInstanceGetParameter(IntPtr instance,
-            [MarshalAs(UnmanagedType.LPStr)] string name, out IntPtr parameter);
+            [MarshalAs(UnmanagedType.LPUTF8Str)] string name, out IntPtr parameter);
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate int ParameterInstanceSetValue(IntPtr parameter, float value);
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -50,8 +52,11 @@ namespace DeskMadeline
         readonly Dictionary<string, IntPtr> descriptions =
             new Dictionary<string, IntPtr>(StringComparer.Ordinal);
 
-        IntPtr coreLibrary, studioLibrary, system, sfxBus;
+        IntPtr coreLibrary, studioLibrary, system, sfxBus, musicBus, chaseMusic;
+        string banksDirectory;
+        bool musicBankLoaded;
         readonly Dictionary<object, IntPtr> loops = new Dictionary<object, IntPtr>();
+        StudioSystemLoadBankFile loadBank;
         StudioSystemGetEvent getEvent;
         StudioSystemUpdate update;
         StudioSystemRelease releaseSystem;
@@ -141,7 +146,7 @@ namespace DeskMadeline
                 studioLibrary = NativeLibrary.Load(runtime.Studio);
                 var createSystem = Export<StudioSystemCreate>("FMOD_Studio_System_Create");
                 var initialize = Export<StudioSystemInitialize>("FMOD_Studio_System_Initialize");
-                var loadBank = Export<StudioSystemLoadBankFile>("FMOD_Studio_System_LoadBankFile");
+                loadBank = Export<StudioSystemLoadBankFile>("FMOD_Studio_System_LoadBankFile");
                 getEvent = Export<StudioSystemGetEvent>("FMOD_Studio_System_GetEvent");
                 var getBus = Export<StudioSystemGetBus>("FMOD_Studio_System_GetBus");
                 update = Export<StudioSystemUpdate>("FMOD_Studio_System_Update");
@@ -166,6 +171,8 @@ namespace DeskMadeline
                 }
                 if (getBus(system, "bus:/gameplay_sfx", out sfxBus) != 0)
                     Check(getBus(system, "bus:/", out sfxBus), "get SFX bus");
+                getBus(system, "bus:/music", out musicBus);
+                banksDirectory = banks;
                 PetWindow.Log("SFX active: " + runtime.Describe() + ", banks from " + banks);
             }
             catch (Exception ex)
@@ -191,11 +198,12 @@ namespace DeskMadeline
             if (Math.Abs(target - appliedVolume) > 0.0001f)
             {
                 if (setBusVolume(sfxBus, target) == 0) appliedVolume = target;
+                if (musicBus != IntPtr.Zero) setBusVolume(musicBus, target);
             }
             update(system);
         }
 
-        public void Play(string eventPath, string parameter = null, float value = 0f)
+        public void Play(string eventPath, string parameter = null, float value = 0f, int? chaserIndex = null)
         {
             if (!Available || Mode == 0 || Volume == 0 || (Mode == 1 && !focused()) || hushed()) return;
             try
@@ -207,6 +215,9 @@ namespace DeskMadeline
                     Check(getParameter(instance, parameter, out IntPtr parameterInstance), "find " + parameter);
                     Check(setParameterValue(parameterInstance, value), "set " + parameter);
                 }
+                if (chaserIndex is int index &&
+                    getParameter(instance, "chaser_count", out IntPtr counter) == 0)
+                    setParameterValue(counter, index);
                 Check(startInstance(instance), "start " + eventPath);
                 releaseInstance(instance); // FMOD retains it until the one-shot finishes.
             }
@@ -259,6 +270,14 @@ namespace DeskMadeline
                 setParameterValue(parameterInstance, value);
         }
 
+        public void FinishKept(object key, string parameter, float value)
+        {
+            if (!loops.TryGetValue(key, out IntPtr instance)) return;
+            SetLoopParameter(key, parameter, value);
+            releaseInstance(instance);
+            loops.Remove(key);
+        }
+
         public void StopLoop() => StopLoop("dream");
 
         public void StopLoop(object key)
@@ -267,6 +286,51 @@ namespace DeskMadeline
             stopInstance(instance, 0); // FMOD_STUDIO_STOP_ALLOWFADE, matching Audio.Stop.
             releaseInstance(instance);
             loops.Remove(key);
+        }
+
+        public void SetChaseMusic(bool enabled)
+        {
+            if (!Available) return;
+            if (!enabled)
+            {
+                if (chaseMusic == IntPtr.Zero) return;
+                stopInstance(chaseMusic, 1); // FMOD_STUDIO_STOP_IMMEDIATE: restore a silent desktop.
+                releaseInstance(chaseMusic);
+                chaseMusic = IntPtr.Zero;
+                update(system);
+                return;
+            }
+            if (chaseMusic != IntPtr.Zero) return;
+
+            IntPtr instance = IntPtr.Zero;
+            try
+            {
+                // Celeste loads this bank separately from SFX. Keep normal launches light.
+                if (!musicBankLoaded)
+                {
+                    string musicBank = Path.Combine(banksDirectory, "music.bank");
+                    if (!File.Exists(musicBank))
+                    {
+                        PetWindow.Log("Chase music unavailable: music.bank not found at " + banksDirectory);
+                        return;
+                    }
+                    Check(loadBank(system, musicBank, 0, out _), "load music.bank");
+                    musicBankLoaded = true;
+                }
+                Check(createInstance(Description(ChaseMusicEvent), out instance), "create Badeline chase music");
+                Check(startInstance(instance), "start Badeline chase music");
+                chaseMusic = instance;
+                if (musicBus != IntPtr.Zero)
+                {
+                    float target = Mode == 0 || (Mode == 1 && !focused()) || hushed() ? 0f : Volume / 100f;
+                    setBusVolume(musicBus, target);
+                }
+            }
+            catch (Exception ex)
+            {
+                if (instance != IntPtr.Zero) releaseInstance(instance);
+                PetWindow.Log("Chase music unavailable: " + ex.Message);
+            }
         }
 
         IntPtr Description(string eventPath)
@@ -282,6 +346,7 @@ namespace DeskMadeline
         {
             if (disposed) return;
             disposed = true;
+            SetChaseMusic(false);
             foreach (object key in new List<object>(loops.Keys)) StopLoop(key);
             DisposeNative();
         }

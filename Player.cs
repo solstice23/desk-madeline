@@ -16,6 +16,7 @@ namespace DeskMadeline
         /// </summary>
         public float LiftX, LiftY;
         public bool Dream;
+        public int SurfaceSoundIndex; // zero uses the desktop's default
         /// <summary>Fills the area beyond the monitors; nothing here can be seen.</summary>
         public bool OffScreen;
     }
@@ -34,7 +35,7 @@ namespace DeskMadeline
         // Input.Feather: the move bindings again, at the aim deadzone rather than the move
         // one. Swimming steers by it, so on a controller it answers where MoveX/MoveY are
         // still silent -- and on a keyboard it is the same eight directions as everything else.
-        public int FeatherX, FeatherY;
+        public float FeatherX, FeatherY;
         public bool JumpHeld;
         public bool GrabHeld;
         public bool JumpPressed;  // already input-buffered (valid this frame)
@@ -64,11 +65,14 @@ namespace DeskMadeline
         public static PlayerSoundEvent Stop(string key) => new PlayerSoundEvent(key, true);
     }
 
+    internal enum RumbleStrength { Light, Medium, Strong, Climb }
+    internal enum RumbleLength { Short, Medium, Long, FullSecond, TwoSeconds }
+
     /// <summary>
     /// Madeline: physics and state machine ported from Celeste Player.cs (Normal/Climb/Dash).
     /// Coordinate unit = game pixel (1:1 with vanilla); rendering upscales by S.
     /// </summary>
-    public class Player
+    public partial class Player
     {
         // ===== Vanilla constants (Player.cs) =====
         const float MaxFall = 160f;
@@ -250,6 +254,8 @@ namespace DeskMadeline
         /// the shell owns the one callback rather than each solid carrying its own.
         /// </summary>
         public Func<IntPtr, PointF, DashCollisionResults> OnDashCollide;
+        public Func<IntPtr, bool> HasDashCollision;
+        public Action<PointF> OnDash;
         public IList<IPetHoldable> Holdables;
         public IPetHoldable Holding { get; private set; }
         public bool IsHoldingGlider => Holding is Glider;
@@ -261,6 +267,7 @@ namespace DeskMadeline
         public Color HairColor = NormalHairColor;
         public readonly PlayerHairSim Hair = new PlayerHairSim();
         public int WavedashCount { get; private set; }
+        internal int HyperJumpCount { get; private set; }
         public int LaunchCount { get; private set; }
         public int DashSequenceCount { get; private set; }
         public int WallJumpEffectCount { get; private set; }
@@ -290,7 +297,8 @@ namespace DeskMadeline
         public string DeathBodyFrameId { get; private set; }
         public int DeathSequenceCount { get; private set; }
         public bool IsRespawning => State == StIntroRespawn;
-        public PointF Center => new PointF(Pos.X, Pos.Y - HitH / 2f);
+        public PointF Center => new PointF(Pos.X, CollisionBottom - HitH / 2f);
+        internal float CollisionBottom => Pos.Y - (State == StStarFly ? 2f : 0f);
         // CommunalHelper keeps the glide angle on the player (DynamicData "elytraGlideAngle");
         // its UpdateSprite hook turns it into a frame. Null until she has first glided.
         float? elytraGlideAngle;
@@ -316,7 +324,10 @@ namespace DeskMadeline
             HitboxAt(x, y, out float l, out float t, out float r, out float b);
             foreach (Solid solid in Solids)
                 if (Overlap(l, t, r, b, solid))
-                    return solid.Dream ? DreamSurfaceSoundIndex : NormalSurfaceSoundIndex;
+                    return solid.Dream ? DreamSurfaceSoundIndex :
+                        solid.SurfaceSoundIndex != 0 ? solid.SurfaceSoundIndex : NormalSurfaceSoundIndex;
+            if (y > Pos.Y && CrossesJumpThru(x, Pos.Y, y, out Solid platform))
+                return platform.SurfaceSoundIndex != 0 ? platform.SurfaceSoundIndex : NormalSurfaceSoundIndex;
             return NormalSurfaceSoundIndex;
         }
 
@@ -324,6 +335,13 @@ namespace DeskMadeline
         {
             if (Ghost) return;      // a rehearsal has no voice
             SoundEvents.Enqueue(new PlayerSoundEvent(path, parameter, value));
+        }
+
+        internal Action<RumbleStrength, RumbleLength> OnRumble { private get; set; }
+
+        void Rumble(RumbleStrength strength, RumbleLength length)
+        {
+            if (!Ghost) OnRumble?.Invoke(strength, length);
         }
 
         /// <summary>True on rehearsal copies: no voice, no hair, no reach into the world.</summary>
@@ -339,7 +357,10 @@ namespace DeskMadeline
             var ghost = (Player)MemberwiseClone();
             ghost.Ghost = true;
             ghost.OnDashCollide = null;
+            ghost.HasDashCollision = null;
+            ghost.OnDash = null;
             ghost.Holdables = null;
+            ghost.currentBooster = ghost.activeBooster = null;
             ghost.FreezeFramesEnabled = false;
             return ghost;
         }
@@ -358,6 +379,26 @@ namespace DeskMadeline
 
         public void GetHitbox(out float left, out float top, out float right, out float bottom)
             => HitboxAt(Pos.X, Pos.Y, out left, out top, out right, out bottom);
+
+        internal void GetHurtbox(out float left, out float top, out float right, out float bottom)
+        {
+            if (State == StStarFly)
+            {
+                left = Pos.X - 3f;
+                right = Pos.X + 3f;
+                top = Pos.Y - 9f;
+                bottom = Pos.Y - 3f;
+                return;
+            }
+            GetHitbox(out left, out top, out right, out bottom);
+            bottom -= 2f;
+        }
+
+        internal bool HurtboxOverlaps(float left, float top, float right, float bottom)
+        {
+            GetHurtbox(out float l, out float t, out float r, out float b);
+            return l < right && r > left && t < bottom && b > top;
+        }
 
         public void ApplyFreeze(float duration)
         {
@@ -378,6 +419,7 @@ namespace DeskMadeline
             wallSlideTimer = WallSlideTime;
             wallBoostTimer = 0f;
             varJumpSpeed = Speed.Y = -140f;
+            Rumble(RumbleStrength.Light, RumbleLength.Medium);
             SpriteScaleX = .6f;
             SpriteScaleY = 1.4f;
         }
@@ -392,6 +434,38 @@ namespace DeskMadeline
             Speed = new PointF(vector.X * 220f * 1.5f, vector.Y * 220f);
             if (Math.Abs(Speed.X) < 100f)
                 Speed.X = Speed.X == 0f ? -Facing * 100f : Math.Sign(Speed.X) * 100f;
+        }
+
+        internal bool SideBounce(int direction, float fromX, float fromY)
+        {
+            if (Math.Abs(Speed.X) > 240f && Math.Sign(Speed.X) == direction) return false;
+            bool wasDucking = Ducking;
+            Ducking = false;
+            MoveVExact((int)MathF.Round(Math.Clamp(fromY - Pos.Y, -4f, 4f)), false);
+            MoveHExact((int)MathF.Round(fromX - (Pos.X - direction * 4f)), false);
+            Ducking = wasDucking;
+            RefillDash();
+            Stamina = ClimbMaxStamina;
+            EnterNormal();
+            jumpGraceTimer = dashAttackTimer = gliderBoostTimer = wallBoostTimer = 0f;
+            varJumpTimer = .2f;
+            autoJump = true;
+            wallSlideTimer = WallSlideTime;
+            forceMoveX = direction;
+            forceMoveXTimer = .3f;
+            Speed.X = direction * 240f;
+            varJumpSpeed = Speed.Y = -140f;
+            Rumble(RumbleStrength.Medium, RumbleLength.Medium);
+            SpriteScaleX = 1.5f;
+            SpriteScaleY = .5f;
+            return true;
+        }
+
+        internal void BounceBlockLaunch(PointF lift)
+        {
+            EnterNormal();
+            Speed = lift;
+            jumpGraceTimer = JumpGraceTime;
         }
 
         /// <param name="snapUp">
@@ -422,6 +496,7 @@ namespace DeskMadeline
 
         public PointF ExplodeLaunch(PointF from, bool snapUp = true, bool sidesOnly = false)
         {
+            Rumble(RumbleStrength.Strong, RumbleLength.Medium);
             ApplyFreeze(.1f);
             PointF vector = SafeNormalize(Center.X - from.X, Center.Y - from.Y, 0f, -1f);
             float dotUp = vector.Y;
@@ -455,7 +530,10 @@ namespace DeskMadeline
             // Assist Mode Invincible flag is active.
             if (Invincible) return;
             if (IsDead || IsRespawning) return;
+            if (State == StStarFly) ClearStarFlyAudio();
+            ClearBoosters();
             if (Holding != null) DropGlider();
+            Rumble(RumbleStrength.Light, RumbleLength.Medium);
             IsDead = true;
             DeathSequenceCount++;
             DeathColor = HairColor;
@@ -502,6 +580,14 @@ namespace DeskMadeline
             PointF direction = SafeNormalize(Center.X - seekerPosition.X,
                 Center.Y - seekerPosition.Y, -Facing, 0f);
             deathRespawnPos = FindNearbySafeRespawn(seekerPosition, direction);
+            Die(direction);
+        }
+
+        internal void DieFromDust(PointF position)
+        {
+            if (Invincible) return;
+            PointF direction = SafeNormalize(Pos.X - position.X, Pos.Y - position.Y, 0f, -1f);
+            deathRespawnPos = FindNearbySafeRespawn(position, direction);
             Die(direction);
         }
 
@@ -687,6 +773,7 @@ namespace DeskMadeline
 
         // External data
         public List<Solid> Solids = new List<Solid>();
+        public List<Solid> JumpThrus = new List<Solid>();
         /// <summary>Water she can swim in. Not solids; see WaterAt.</summary>
         public List<Solid> Waters = new List<Solid>();
         bool wasInWater;
@@ -710,13 +797,14 @@ namespace DeskMadeline
         }
 
         // ===== Collision =====
-        float HitH => Ducking ? 6f : 11f;
+        internal const float HitHalfWidth = 4f, StandingHitHeight = 11f;
+        float HitH => State == StStarFly ? 8f : Ducking ? 6f : StandingHitHeight;
 
         void HitboxAt(float x, float y, out float l, out float t, out float r, out float b)
-        { l = x - 4; r = x + 4; t = y - HitH; b = y; }
+        { l = x - HitHalfWidth; r = x + HitHalfWidth; b = y - (State == StStarFly ? 2f : 0f); t = b - HitH; }
 
         void HitboxAt(float x, float y, float h, out float l, out float t, out float r, out float b)
-        { l = x - 4; r = x + 4; t = y - h; b = y; }
+        { l = x - HitHalfWidth; r = x + HitHalfWidth; t = y - h; b = y; }
 
         static bool Overlap(float l, float t, float r, float b, in Solid s)
             => l < s.R && r > s.L && t < s.B && b > s.T;
@@ -864,13 +952,13 @@ namespace DeskMadeline
         }
 
         /// <summary>Grounded check: must be on a platform top surface (not inside the platform).</summary>
-        bool CheckGroundAt(float x, float y)
+        internal bool CheckGroundAt(float x, float y)
         {
             HitboxAt(x, y + 1, out float l, out float t, out float r, out float b);
             HitboxAt(x, y, out float l0, out float t0, out float r0, out float b0);
             foreach (var s in Solids)
                 if (Overlap(l, t, r, b, s) && !Overlap(l0, t0, r0, b0, s)) return true;
-            return false;
+            return CrossesJumpThru(x, y, y + 1f, out _);
         }
 
         bool CheckGround()
@@ -880,17 +968,45 @@ namespace DeskMadeline
             foreach (var s in Solids)
                 if (Overlap(l, t, r, b, s) && !Overlap(l0, t0, r0, b0, s))
                 { GroundId = s.Id; return true; }
+            if (CrossesJumpThru(Pos.X, Pos.Y, Pos.Y + 1f, out Solid platform))
+            { GroundId = platform.Id; return true; }
             GroundId = IntPtr.Zero;
             return false;
         }
 
+        bool CrossesJumpThru(float x, float fromY, float toY, out Solid platform, IntPtr ignore = default)
+        {
+            HitboxAt(x, fromY, out float left, out _, out float right, out float bottom);
+            float targetBottom = bottom + toY - fromY;
+            foreach (Solid jumpThru in JumpThrus)
+            {
+                if (jumpThru.Id == ignore || left >= jumpThru.R || right <= jumpThru.L ||
+                    bottom > jumpThru.T || targetBottom <= jumpThru.T) continue;
+                platform = jumpThru;
+                return true;
+            }
+            platform = default;
+            return false;
+        }
+
+        internal bool IsRidingJumpThru(Solid platform) => !IsDead && !IsRespawning && !BeingDragged &&
+            State != StClimb && State != StDreamDash && Speed.Y >= 0f &&
+            CollisionBottom <= platform.T && CollisionBottom + 1f > platform.T &&
+            Pos.X - 4f < platform.R && Pos.X + 4f > platform.L;
+
+        internal void MoveWithPlatform(int x, int y, IntPtr id)
+        {
+            if (x != 0) MoveHExact(x, notifyCollision: false, ignore: id);
+            if (y != 0) MoveVExact(y, notifyCollision: false, ignore: id);
+        }
+
         bool CanUnDuck => CanUnDuckAt(Pos.X, Pos.Y);
-        bool CanUnDuckAt(float x, float y) => !CollideAt(x, y, 11f);
+        bool CanUnDuckAt(float x, float y) => !CollideAt(x, y, StandingHitHeight);
 
         // Vanilla: upward dash extends the check distance from 3 to 5
         bool WallJumpCheck(int dir) => CollideAt(Pos.X + dir * (DashAttacking && DashDir.X == 0f && DashDir.Y == -1f ? 5 : 3), Pos.Y);
         bool ClimbCheck(int dir, int yAdd = 0) => CollideAt(Pos.X + dir * 2, Pos.Y + yAdd);
-        bool DashAttacking => dashAttackTimer > 0f;  // dash-attack window (0.3s after dash ends)
+        bool DashAttacking => dashAttackTimer > 0f || State == StRedDash;
         // upward-dash wall check: |X|<=0.2 and Y<=-0.75 → SuperWallJump
         bool SuperWallJumpAngleCheck => Math.Abs(DashDir.X) <= 0.2f && DashDir.Y <= -0.75f;
 
@@ -913,7 +1029,7 @@ namespace DeskMadeline
             MoveVExact(n);
         }
 
-        void MoveHExact(int n, bool notifyCollision = true)
+        void MoveHExact(int n, bool notifyCollision = true, IntPtr ignore = default)
         {
             int sign = Math.Sign(n);
             while (n != 0)
@@ -930,6 +1046,7 @@ namespace DeskMadeline
                 IntPtr hit = IntPtr.Zero;
                 foreach (var s in Solids)
                 {
+                    if (ignore != IntPtr.Zero && s.Id == ignore) continue;
                     if (!Overlap(l, t, r, b, s)) continue;
                     bool inside = Overlap(l0, t0, r0, b0, s);
                     // A window border only collides from the outside: one opening around her
@@ -959,7 +1076,7 @@ namespace DeskMadeline
                     // way vanilla's does; StRedDash is unreachable here today, and the guard
                     // is ported with the rest so that it stays true if that changes.
                     if (DashAttacking && Math.Sign(DashDir.X) == sign && hit != IntPtr.Zero &&
-                        OnDashCollide != null)
+                        OnDashCollide != null && (HasDashCollision == null || HasDashCollision(hit)))
                     {
                         DashCollisionResults result = OnDashCollide(hit, new PointF(sign, 0f));
                         if (result == DashCollisionResults.NormalOverride)
@@ -978,7 +1095,7 @@ namespace DeskMadeline
             }
         }
 
-        void MoveVExact(int n, bool notifyCollision = true)
+        void MoveVExact(int n, bool notifyCollision = true, IntPtr ignore = default)
         {
             int sign = Math.Sign(n);
             while (n != 0)
@@ -995,10 +1112,13 @@ namespace DeskMadeline
                 IntPtr hit = IntPtr.Zero;
                 foreach (var s in Solids)
                 {
+                    if (ignore != IntPtr.Zero && s.Id == ignore) continue;
                     if (!Overlap(l, t, r, b, s)) continue;
                     bool inside = Overlap(l0, t0, r0, b0, s);
                     if (s.Dream || !inside) { hit = s.Id; blocked = true; held = inside; break; }
                 }
+                if (!blocked && sign > 0 && CrossesJumpThru(Pos.X, Pos.Y, Pos.Y + 1f, out Solid platform, ignore))
+                { blocked = true; hit = platform.Id; }
                 if (blocked)
                 {
                     counter.Y = 0;
@@ -1007,7 +1127,7 @@ namespace DeskMadeline
                     // The vertical half has no NormalOverride mapping in vanilla; a vertical
                     // rebound is straight up, with no sideways part.
                     if (DashAttacking && Math.Sign(DashDir.Y) == sign && hit != IntPtr.Zero &&
-                        OnDashCollide != null)
+                        OnDashCollide != null && (HasDashCollision == null || HasDashCollision(hit)))
                     {
                         DashCollisionResults result = OnDashCollide(hit, new PointF(0f, sign));
                         if (State == StRedDash) result = DashCollisionResults.Ignore;
@@ -1103,6 +1223,7 @@ namespace DeskMadeline
 
         bool OnCollideH(int sign)
         {
+            if (State == StStarFly) { StarFlyBump(horizontal: true); return false; }
             // CommunalHelper consumes Elytra collision callbacks without changing
             // velocity; GlideUpdate chooses the next state on the following tick.
             if (State == StElytra) return false;
@@ -1110,14 +1231,14 @@ namespace DeskMadeline
             // Vanilla turns a grounded horizontal dash into a duck when the
             // crouched hitbox fits one pixel ahead.  The collision still stops
             // movement for this frame, but does not kill dash speed/attack.
-            if (State == StDash && onGround && !CollideAt(Pos.X + sign, Pos.Y, 6f))
+            if ((State == StDash || State == StRedDash) && onGround && !CollideAt(Pos.X + sign, Pos.Y, 6f))
             {
                 Ducking = true;
                 return false;
             }
 
             // Dash horizontal wall hit: vertical corner correction ±1..4 (prefer snapping down to ground)
-            if (State == StDash && Speed.Y == 0f && Speed.X != 0f)
+            if ((State == StDash || State == StRedDash) && Speed.Y == 0f && Speed.X != 0f)
             {
                 for (int i = 1; i <= DashCornerCorrection; i++)
                 {
@@ -1142,17 +1263,19 @@ namespace DeskMadeline
             Speed.X = 0;
             dashAttackTimer = 0f;
             gliderBoostTimer = 0f;
+            if (State == StRedDash) RedDashHit();
             return false;
         }
 
         bool OnCollideV(int sign)
         {
+            if (State == StStarFly) { StarFlyBump(horizontal: false); return false; }
             if (State == StElytra) return false;
 
             if (sign > 0)
             {
                 // Air-dash landing: horizontal corner correction ±1..4, slide onto platform edges (dash state only; vanilla)
-                if (State == StDash && !dashStartedOnGround)
+                if ((State == StDash || State == StRedDash) && !dashStartedOnGround)
                 {
                     if (Speed.X <= 0.01f)
                         for (int n = -1; n >= -DashCornerCorrection; n--)
@@ -1162,6 +1285,7 @@ namespace DeskMadeline
                             if (!CheckGroundAt(Pos.X + n, Pos.Y)) { MoveHExact(n, false); MoveVExact(1, false); return true; }
                 }
                 if (TryEnterDreamDash(Pos.X, Pos.Y + sign, 0, sign)) return true;
+                bool landed = Speed.Y > 0f && State != StSwim;
                 // Down-diagonal dash landing → wavedash: convert to crouched ground dash (vanilla is state-agnostic; same conditions)
                 // Press jump on the landing frame → hyper 325 launch; core of air down-diagonal dash + land-jump
                 if (DashDir.X != 0 && DashDir.Y > 0 && Speed.Y > 0)
@@ -1179,6 +1303,7 @@ namespace DeskMadeline
                     SpriteScaleY = 1f - 0.6f * amount;
                     if (highestAirY < Pos.Y - 50f && Speed.Y >= MaxFall && Math.Abs(Speed.X) >= MaxRun)
                         PlaySprite("runStumble");
+                    if (landed) Rumble(RumbleStrength.Light, RumbleLength.Short);
                     PlaySound(playFootstepOnLand > 0f
                         ? "event:/char/madeline/footstep"
                         : "event:/char/madeline/landing", "surface_index",
@@ -1191,6 +1316,7 @@ namespace DeskMadeline
                 dashAttackTimer = 0f;
                 gliderBoostTimer = 0f;
                 Speed.Y = 0;
+                if (State == StRedDash) RedDashHit();
                 return false;
             }
             else
@@ -1215,6 +1341,7 @@ namespace DeskMadeline
                 gliderBoostTimer = 0f;
                 // Vanilla: ceiling hit cancels variable jump (prevents keeping low-gravity arc after headbonk)
                 if (varJumpTimer < 0.15f) varJumpTimer = 0;
+                if (State == StRedDash) RedDashHit();
                 return false;
             }
         }
@@ -1252,6 +1379,8 @@ namespace DeskMadeline
         /// <summary>Reset to a position: clear speed/state/dashes/stamina/timers; reset hair.</summary>
         public void ResetTo(PointF pos)
         {
+            if (State == StStarFly) ClearStarFlyAudio();
+            ClearBoosters();
             if (Holding != null)
             {
                 Holding.Release(PointF.Empty, Solids);
@@ -1265,8 +1394,10 @@ namespace DeskMadeline
             Dashes = DashCapacity;
             Stamina = ClimbMaxStamina;
             Ducking = false;
-            onGround = false;
+            onGround = wasOnGround = false;
             GroundId = IntPtr.Zero;
+            EndRide();
+            ResetLiftSpeed();
             BeingDragged = false;
             jumpBufferTimer = 0;
             dashBufferTimer = 0;
@@ -1331,6 +1462,22 @@ namespace DeskMadeline
             if (!Ghost) Hair.Reset(new PointF(Pos.X, Pos.Y - 9), Facing);
         }
 
+        // Picking her up interrupts motion and clears the same transient state as ResetTo.
+        // The desktop gesture preserves the current resources and the previous respawn point.
+        internal void BeginDesktopDrag()
+        {
+            int dashes = Dashes;
+            float stamina = Stamina;
+            PointF respawn = deathRespawnPos;
+            if (State == StDash) CallDashEvents();
+            ResetTo(Pos);
+            Dashes = lastDashes = dashes;
+            Stamina = stamina;
+            deathRespawnPos = respawn;
+            BeingDragged = true;
+            PlaySprite("dangling");
+        }
+
         void BeginRespawn()
         {
             PointF effectStart = DeathPosition;
@@ -1374,8 +1521,20 @@ namespace DeskMadeline
             Dashes = DashCapacity;
         }
 
+        internal bool UseRefill(bool twoDashes = false)
+        {
+            int capacity = twoDashes ? 2 : DashCapacity;
+            if (Dashes < capacity || Stamina < 20f)
+            {
+                Dashes = capacity;
+                Stamina = ClimbMaxStamina;
+                return true;
+            }
+            return false;
+        }
+
         // ===== Main update =====
-        public void Update(float dt, PetInput input)
+        public void Update(float dt, PetInput input, float sceneTime = 0f, Action<Player> checkPlayerColliders = null)
         {
             if (IsDead)
             {
@@ -1556,6 +1715,7 @@ namespace DeskMadeline
 
             if (!BeingDragged)
             {
+                if (IsTired) Rumble(RumbleStrength.Light, RumbleLength.Short);
                 bool pickupCompletedThisFrame = false;
                 if (State == StPickup)
                 {
@@ -1580,6 +1740,7 @@ namespace DeskMadeline
                         {
                             if (Holding.SlowFall && gliderBoostTimer > 0f && gliderBoostDir.Y < 0f)
                             {
+                                Rumble(RumbleStrength.Medium, RumbleLength.Short);
                                 gliderBoostTimer = 0f;
                                 Speed.Y = Math.Min(Speed.Y, -DashSpeed * Math.Abs(gliderBoostDir.Y));
                             }
@@ -1641,12 +1802,16 @@ namespace DeskMadeline
                         if (normalDashRequested && State != StElytra)
                             State = BeginDash(input, normalDashWasCrouch);
                         break;
-                    case StClimb: ClimbUpdate(dt, input); break;
+                    case StClimb: ClimbUpdate(dt, input, sceneTime); break;
                     case StSwim: SwimUpdate(dt, input); break;
                     case StDash: DashUpdate(dt, input); break;
+                    case StBoost: BoostUpdate(dt, input); break;
+                    case StRedDash: RedDashUpdate(input); break;
+                    case StHitSquash: HitSquashUpdate(dt, input); break;
                     case StDreamDash: DreamDashUpdate(dt, input); break;
                     case StElytra: ElytraUpdate(dt, input); break;
                     case StLaunch: LaunchUpdate(dt, input); break;
+                    case StStarFly: StarFlyUpdate(dt, input, sceneTime); break;
                 }
 
                 // Monocle's StateMachine runs the state update before the state coroutine.
@@ -1660,11 +1825,12 @@ namespace DeskMadeline
                 // this very frame, and a fresh coroutine spends this frame on its
                 // `yield return null` -- so the aim it reads is the next frame's, not this
                 // one's, exactly as when the dash began from another state.
-                if (dashAimPending && stateBeforeUpdate == StDash &&
+                if (dashAimPending && (stateBeforeUpdate == StDash || stateBeforeUpdate == StRedDash) &&
                     DashSequenceCount == dashCountBeforeUpdate)
                 {
                     dashAimPending = false;
                     if (State == StDash) ApplyDashAim();
+                    else if (State == StRedDash) ApplyRedDashAim();
                 }
 
                 // Player.DashEnd, which the StateMachine runs on the way out of the dash.  The
@@ -1672,18 +1838,24 @@ namespace DeskMadeline
                 // effects are not: leaving on the first frame, as a super or hyper does when
                 // jump and dash are pressed together, still sounds the dash.
                 if (stateBeforeUpdate == StDash && State != StDash) CallDashEvents();
+                if (stateBeforeUpdate == StRedDash && State != StRedDash && DashSequenceCount == dashCountBeforeUpdate)
+                    CallDashEvents();
 
                 // Player.orig_Update: an airborne horizontal dash snaps down to a floor
                 // up to DashVFloorSnapDist away. This is what lets a dash aimed slightly
                 // above the ground land grounded, which is the setup for supers/hypers
                 // off a near-ground dash. (DashCorrectCheck only guards LedgeBlockers,
                 // which the desktop pet has none of, so only the solid check remains.)
-                if (!onGround && DashAttacking && DashDir.Y == 0f && CollideAt(Pos.X, Pos.Y + DashVFloorSnapDist))
+                if (!onGround && Speed.Y <= 0f && (State != StClimb || lastClimbMove == -1) &&
+                    State != StDreamDash && JumpThrus.Exists(platform => OverlapsHitbox(platform)))
+                    MoveV(-40f * dt);
+                if (!onGround && DashAttacking && DashDir.Y == 0f && (CollideAt(Pos.X, Pos.Y + DashVFloorSnapDist) ||
+                    CrossesJumpThru(Pos.X, Pos.Y, Pos.Y + DashVFloorSnapDist, out _)))
                     MoveVExact(DashVFloorSnapDist);
 
                 // Vanilla releases the duck hitbox while falling once standing
                 // space is available (except during climb).
-                if (Speed.Y > 0f && CanUnDuck && !onGround && jumpGraceTimer <= 0f && State != StClimb)
+                if (Speed.Y > 0f && CanUnDuck && !onGround && jumpGraceTimer <= 0f && State != StClimb && State != StStarFly)
                     Ducking = false;
                 }
 
@@ -1754,6 +1926,9 @@ namespace DeskMadeline
             SpriteScaleY = Approach(SpriteScaleY, 1f, 1.75f * dt);
 
             UpdateSprite(dt, input);
+            if (!IsDead && !BeingDragged && !Ghost) checkPlayerColliders?.Invoke(this);
+            if (IsDead) return;
+            UpdateBoosterLinks();
             UpdateHairColor(dt);
 
             // Actor.Update's tail: the lift speed set this frame is spent, and the kept one
@@ -1821,7 +1996,8 @@ namespace DeskMadeline
 
             Hair.Update(dt);
             float anchorY = -9f * SpriteScaleY;
-            Hair.AfterUpdate(dt, new PointF(Pos.X + hx * Facing, Pos.Y + anchorY + hy), Facing, HairCount);
+            Hair.AfterUpdate(dt, new PointF(Pos.X + hx * Facing, Pos.Y + anchorY + hy), Facing, HairCount,
+                simulateMotion: State != StStarFly);
             // il_PlayerHair_AfterUpdate's hairGrowsOptimize (BetterHairMotionOnGrows, on by default):
             // grown hair spreads out from its end rather than bunching on it.
             if (Skin != null)
@@ -2075,12 +2251,14 @@ namespace DeskMadeline
             carryOffset = pickupCurveBegin;
             State = StPickup;
             PlaySound("event:/char/madeline/crystaltheo_lift");
+            Rumble(RumbleStrength.Medium, RumbleLength.Short);
             return true;
         }
 
         void ThrowGlider()
         {
             if (Holding == null) return;
+            Rumble(RumbleStrength.Strong, RumbleLength.Short);
             Holding.Release(new PointF(Facing, 0f), Solids);
             Holding = null;
             Speed.X -= 80f * Facing;
@@ -2091,6 +2269,7 @@ namespace DeskMadeline
         void DropGlider()
         {
             if (Holding == null) return;
+            Rumble(RumbleStrength.Light, RumbleLength.Short);
             IPetHoldable held = Holding;
             held.Release(PointF.Empty, Solids);
             Holding = null;
@@ -2171,6 +2350,7 @@ namespace DeskMadeline
                 Ducking = false;
                 Speed.X *= DuckSuperJumpXMult;
                 Speed.Y *= DuckSuperJumpYMult;
+                HyperJumpCount++;
             }
             varJumpSpeed = Speed.Y;
             gliderBoostTimer = 0.55f;
@@ -2264,6 +2444,7 @@ namespace DeskMadeline
                 SweatAnimId = "jump";
                 sweatJumpTimer = 0.4f;
                 SweatAnimSequenceCount++;
+                Rumble(RumbleStrength.Light, RumbleLength.Medium);
             }
             dreamJump = false;   // vanilla ClimbJump clears it before jumping
             Jump(input, particles: false);
@@ -2295,6 +2476,7 @@ namespace DeskMadeline
             wallSlideTimer = WallSlideTime;
             climbNoMoveTimer = 0.1f;
             lastClimbMove = 0;
+            Rumble(RumbleStrength.Medium, RumbleLength.Short);
             for (int i = 0; i < 2; i++)
             {
                 if (CollideAt(Pos.X + Facing, Pos.Y)) break;
@@ -2482,27 +2664,49 @@ namespace DeskMadeline
         /// for itself, and more than one can say yes -- a wall she is holding while her feet are
         /// still on the floor is two.
         /// </summary>
-        public bool IsRiding(Solid solid)
+        public bool IsRiding(Solid solid) => IsRidingAt(solid, Pos);
+
+        bool IsRidingAt(Solid solid, PointF position)
         {
             if (IsDead || IsRespawning) return false;
             // Vanilla: dream dashing rides whatever it is inside; climbing rides what is under
             // her hand, a pixel in the way she faces; anything else rides what is a pixel below.
             if (State == StDreamDash)
             {
-                HitboxAt(Pos.X, Pos.Y, out float dl, out float dt, out float dr, out float db);
+                HitboxAt(position.X, position.Y, out float dl, out float dt, out float dr, out float db);
                 return Overlap(dl, dt, dr, db, solid);
             }
-            float x = State == StClimb ? Pos.X + Facing : Pos.X;
-            float y = State == StClimb ? Pos.Y : Pos.Y + 1f;
+            float x = State == StClimb ? position.X + Facing : position.X;
+            float y = State == StClimb ? position.Y : position.Y + 1f;
             HitboxAt(x, y, out float l, out float t, out float r, out float b);
             return Overlap(l, t, r, b, solid);
         }
 
-        public void RideAlong(float dx, float dy)
+        internal bool HasPlatformContact(Solid solid, PointF position) =>
+            IsRidingAt(solid, position) && (State == StDreamDash ||
+                !OverlapsHitboxAt(solid, position.X, position.Y));
+
+        internal bool CanStandAt(PointF position) => CanUnDuckAt(position.X, position.Y);
+
+        internal void FollowDesktopPlatform(int x, int y, IntPtr id)
         {
-            if (RidingId != rideAlongId)
+            PointF before = Pos;
+            MoveWithPlatform(x, y, id);
+            PointF shift = new PointF(Pos.X - before.X, Pos.Y - before.Y);
+            if (shift.IsEmpty) return;
+            for (int i = 0; i < Hair.Nodes.Count; i++)
+                Hair.Nodes[i] = new PointF(Hair.Nodes[i].X + shift.X, Hair.Nodes[i].Y + shift.Y);
+        }
+
+        public void RideAlong(float dx, float dy) => RideAlong(dx, dy, RidingId);
+
+        // A desktop can snapshot the rider before publishing the new window geometry.
+        // A climbing probe at the old position no longer reaches a wall that just moved.
+        internal void RideAlong(float dx, float dy, IntPtr ridingId)
+        {
+            if (ridingId != rideAlongId)
             {
-                rideAlongId = RidingId;
+                rideAlongId = ridingId;
                 rideRemainder = PointF.Empty;
             }
             rideRemainder = new PointF(rideRemainder.X + dx, rideRemainder.Y + dy);
@@ -2640,20 +2844,17 @@ namespace DeskMadeline
         public void DisplaceOutOfSolids()
         {
             if (!CollideAt(Pos.X, Pos.Y)) return;
-            // Nearest first, and nearest means nearest: the squish wiggle walks its offsets in
-            // a fixed order that would take a twenty pixel drop over a one pixel sidestep, and
-            // at this range that is the difference between being nudged aside and being thrown.
-            for (int radius = 1; radius <= DisplaceReach; radius++)
-                for (int x = -radius; x <= radius; x++)
-                    for (int y = -radius; y <= radius; y++)
-                    {
-                        if (Math.Max(Math.Abs(x), Math.Abs(y)) != radius) continue;
-                        if (CollideAt(Pos.X + x, Pos.Y + y)) continue;
-                        Pos = new PointF(Pos.X + x, Pos.Y + y);
-                        return;
-                    }
-            // Nowhere within reach: leave her where she is rather than kill her for it. She is
-            // inside something and can walk out, which is what she could always do.
+            PointF nearest = Pos;
+            int best = DisplaceReach * DisplaceReach + 1;
+            for (int y = -DisplaceReach; y <= DisplaceReach; y++)
+                for (int x = -DisplaceReach; x <= DisplaceReach; x++)
+                {
+                    int distance = x * x + y * y;
+                    if (distance >= best || CollideAt(Pos.X + x, Pos.Y + y)) continue;
+                    nearest = new PointF(Pos.X + x, Pos.Y + y);
+                    best = distance;
+                }
+            Pos = nearest;
         }
 
         /// <summary>
@@ -2804,7 +3005,7 @@ namespace DeskMadeline
                 return;
             }
 
-            // Input.Feather.Value.SafeNormalize(): the eight directions as a unit vector.
+            // Input.Feather.Value.SafeNormalize(): keyboard or analog stick direction.
             float aimX = input.FeatherX, aimY = input.FeatherY;
             float length = (float)Math.Sqrt(aimX * aimX + aimY * aimY);
             if (length > 0f) { aimX /= length; aimY /= length; }
@@ -2837,7 +3038,7 @@ namespace DeskMadeline
         }
 
         // ===== Climb state =====
-        void ClimbUpdate(float dt, PetInput input)
+        void ClimbUpdate(float dt, PetInput input, float sceneTime)
         {
             climbNoMoveTimer -= dt;
             if (onGround) Stamina = ClimbMaxStamina;
@@ -2923,6 +3124,14 @@ namespace DeskMadeline
                 if (lastClimbMove < 0) Stamina -= 45.4545f * dt;
                 else if (lastClimbMove == 0) Stamina -= ClimbStillCost * dt; // Vanilla: holding still on a wall drains 10 stamina/s
             }
+            if (climbNoMoveTimer <= 0f && (lastClimbMove < 0 || !onGround))
+            {
+                // Monocle.Scene.OnInterval uses level time, so grabbing a wall
+                // does not restart the vibration cadence.
+                float interval = lastClimbMove < 0 ? .2f : .8f;
+                if ((int)((sceneTime - dt) / interval) < (int)(sceneTime / interval))
+                    Rumble(RumbleStrength.Climb, RumbleLength.Short);
+            }
             if (Stamina <= 0)
             {
                 Stamina = 0;
@@ -2990,6 +3199,7 @@ namespace DeskMadeline
             dashStartedOnGround = onGround;
             dashCooldownTimer = DashCooldown;
             dashRefillCooldownTimer = DashRefillCooldown;
+            Rumble(RumbleStrength.Strong, RumbleLength.Medium); // DashBegin, without Dash Assist
             dashAttackTimer = DashAttackTime;
             if (SuperDashing) dashAttackTimer += SuperDashAttackBonus;
             gliderBoostTimer = 0.55f;
@@ -3064,6 +3274,8 @@ namespace DeskMadeline
         {
             if (calledDashEvents) return;
             calledDashEvents = true;
+            OnDash?.Invoke(DashDir);
+            if (LaunchCurrentBooster()) return;
             bool rightSound = DashDir.X == 0f && DashDir.Y == 0f
                 ? Facing > 0
                 : DashDir.Y < 0f || (DashDir.Y == 0f && DashDir.X > 0f);
@@ -3164,6 +3376,7 @@ namespace DeskMadeline
         // restores the resources the original DreamDashEnd restores.
         void DreamDashUpdate(float dt, PetInput input)
         {
+            Rumble(RumbleStrength.Light, RumbleLength.Medium);
             // Vanilla calls NaiveMove before testing the new overlap.  Keeping this
             // order is frame-critical for dream jumps, double jumps and dream tech.
             PointF beforeMove = Pos;
@@ -3267,6 +3480,7 @@ namespace DeskMadeline
             RefillDash();
             Stamina = ClimbMaxStamina;
             freezeTimer = FreezeFramesEnabled ? 0.05f : 0f;
+            Rumble(RumbleStrength.Medium, RumbleLength.Short); // DreamDashEnd runs before the next state begins
             if (enterClimb)
             {
                 EnterClimb();
@@ -3281,6 +3495,7 @@ namespace DeskMadeline
         {
             if (Invincible || IsDead) return;
             if (Holding != null) DropGlider();
+            Rumble(RumbleStrength.Light, RumbleLength.Medium);
             IsDead = true;
             DeathSequenceCount++;
             PlaySound("event:/char/madeline/death");
@@ -3309,6 +3524,12 @@ namespace DeskMadeline
         /// </summary>
         void UpdateHairColor(float dt)
         {
+            if (State == StStarFly)
+            {
+                HairColor = StarFlySpriteColor;
+                lastDashes = Dashes;
+                return;
+            }
             // PlayerUpdateHairHook opens by clearing the flash it is about to look for.
             SmhHair smh = Skin?.Hair;
             if (smh != null) smh.HairFlashing = false;
@@ -3480,7 +3701,7 @@ namespace DeskMadeline
                     (anim == "carryTheoWalk" && (frame == 0 || frame == 6)) ||
                     (anim == "push" && (frame == 8 || frame == 15)))
                 {
-                    if (CollideAt(Pos.X, Pos.Y + 1f))
+                    if (CollideAt(Pos.X, Pos.Y + 1f) || CrossesJumpThru(Pos.X, Pos.Y, Pos.Y + 1f, out _))
                         PlaySound("event:/char/madeline/footstep", "surface_index", GroundSurfaceSoundIndex);
                 }
                 else if ((anim == "climbUp" && frame == 5) || (anim == "climbDown" && frame == 5))

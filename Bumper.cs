@@ -56,6 +56,7 @@ namespace DeskMadeline
         public int AmbientPuffs { get; private set; }
         /// <summary>The way she went the last time it threw her, for the burst that goes with it.</summary>
         public PointF LaunchDirection { get; private set; }
+        public PointF HitPosition { get; private set; }
 
         float sineCounter, respawnTimer, ambientTimer;
         readonly Animator animator;
@@ -96,17 +97,22 @@ namespace DeskMadeline
             };
         }
 
-        /// <summary>
-        /// One frame: wander, count down a hit, and throw her if she is touching it.
-        /// </summary>
-        /// <remarks>
-        /// The order is Bumper.Update's -- the timer, then the position -- and the collision is
-        /// where Monocle would run it, after both, so that what she is tested against is where
-        /// it has moved to this frame rather than where it was last.
-        /// </remarks>
         public void Update(float dt, Player player)
         {
             AmbientPuffs = 0;
+            // PlayerCollider is the first component in Bumper.base.Update.
+            // It sees the previous position and cooldown before either is advanced.
+            if (Ready && !BeingDragged && !Removed && player != null && !player.BeingDragged &&
+                !player.IsDead && !player.IsRespawning && player.OverlapsCircle(Pos, Radius))
+            {
+                HitPosition = Pos;
+                respawnTimer = RespawnTime;
+                SoundEvents.Enqueue(new PlayerSoundEvent("event:/game/06_reflection/pinballbumper_hit"));
+                LaunchDirection = player.ExplodeLaunch(HitPosition, snapUp: false);
+                Hits++;
+                animator.Play("hit", restart: true);
+            }
+            animator.Update(dt);
             if (respawnTimer > 0f)
             {
                 respawnTimer -= dt;
@@ -123,19 +129,6 @@ namespace DeskMadeline
                 while (ambientTimer >= .05f) { ambientTimer -= .05f; AmbientPuffs++; }
             }
             sineCounter = (sineCounter + (float)(Math.PI * 2.0) * SineFrequency * dt) % SineWrap;
-            animator.Update(dt);
-
-            if (BeingDragged || player == null || player.IsDead || player.IsRespawning) return;
-            if (respawnTimer > 0f || !player.OverlapsCircle(Pos, Radius)) return;
-
-            respawnTimer = RespawnTime;
-            SoundEvents.Enqueue(new PlayerSoundEvent(
-                "event:/game/06_reflection/pinballbumper_hit"));
-            // snapUp false: a bumper never sends her straight up for coming at it from above,
-            // the way a puffer does. Whatever way she arrived is the way she leaves.
-            LaunchDirection = player.ExplodeLaunch(Pos, snapUp: false);
-            Hits++;
-            animator.Play("hit", restart: true);
         }
 
         public void BeginDrag() => BeingDragged = true;

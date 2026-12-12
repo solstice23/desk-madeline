@@ -147,7 +147,7 @@ namespace DeskMadeline
 
         public void BeginDrag(Player player)
         {
-            if (Holder == player) player.ReleaseHoldableForDrag(this);
+            if (player != null && Holder == player) player.ReleaseHoldableForDrag(this);
             BeingDragged = true;
             Holder = null;
             Speed = PointF.Empty;

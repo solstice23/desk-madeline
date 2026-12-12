@@ -82,6 +82,17 @@ namespace DeskMadeline
         readonly Dictionary<Bitmap, ID2D1Bitmap1> trailBitmaps = new Dictionary<Bitmap, ID2D1Bitmap1>();
         readonly HashSet<Bitmap> liveTrailBitmaps = new HashSet<Bitmap>();
         readonly List<Bitmap> deadTrailBitmaps = new List<Bitmap>();
+        readonly Dictionary<ItemBitmap, CachedItemBitmap> itemBitmaps = new Dictionary<ItemBitmap, CachedItemBitmap>();
+        readonly HashSet<ItemBitmap> liveItemBitmaps = new HashSet<ItemBitmap>();
+        readonly List<ItemBitmap> deadItemBitmaps = new List<ItemBitmap>();
+        readonly List<int> sortedLayerIndices = new List<int>();
+        ID2D1SolidColorBrush solidBrush;
+
+        struct CachedItemBitmap
+        {
+            public ID2D1Bitmap1 Gpu;
+            public int Version, Width, Height;
+        }
 
         int scale;
         int targetWidth;
@@ -124,6 +135,7 @@ namespace DeskMadeline
             d2dFactory = D2D1CreateFactory<ID2D1Factory1>(FactoryType.MultiThreaded, DebugLevel.None);
             d2dDevice = d2dFactory.CreateDevice(dxgiDevice);
             d2dContext = d2dDevice.CreateDeviceContext(DeviceContextOptions.None);
+            solidBrush = d2dContext.CreateSolidColorBrush(new Color4(0, 0, 0, 0));
             compositionDevice = DCompositionCreateDevice<IDCompositionDevice>(dxgiDevice);
         }
 
@@ -176,7 +188,8 @@ namespace DeskMadeline
         /// the GPU copy of the canvas is brought up to date there and nowhere else.
         /// </param>
         public void Present(GameCanvas canvas, Rectangle changed, int screenLeft, int screenTop,
-            TrailStamp[] trails, int trailCount, int foregroundStart = int.MaxValue)
+            TrailStamp[] trails, int trailCount, int foregroundStart = int.MaxValue,
+            IReadOnlyList<DesktopLayer> desktopLayers = null, bool heartPickupForeground = false)
         {
             if (sourceUndefined)
             {
@@ -191,26 +204,38 @@ namespace DeskMadeline
                 sourceBitmap.CopyFromMemory(changed, uploadScratch, (uint)(changed.Width * 4)).CheckError();
             }
 
-            // TrailManager snapshots are immutable. Upload each tiny 64x64 stamp once
-            // and keep it in GPU memory until that snapshot expires.
+            // TrailManager snapshots and cached portrait bitmaps are immutable. Upload each
+            // once and keep it in GPU memory until it is no longer referenced.
             liveTrailBitmaps.Clear();
             for (int i = 0; i < trailCount; i++)
+                EnsureTrailBitmap(trails[i].Bitmap);
+
+            liveItemBitmaps.Clear();
+            sortedLayerIndices.Clear();
+            if (desktopLayers != null && desktopLayers.Count > 0)
             {
-                Bitmap source = trails[i].Bitmap;
-                if (source == null) continue;
-                liveTrailBitmaps.Add(source);
-                if (!trailBitmaps.ContainsKey(source))
+                for (int i = 0; i < desktopLayers.Count; i++)
                 {
-                    var props = new BitmapProperties1(
-                        new Vortice.DCommon.PixelFormat(Format.B8G8R8A8_UNorm, Vortice.DCommon.AlphaMode.Premultiplied),
-                        96, 96, BitmapOptions.None);
-                    var gpu = d2dContext.CreateBitmap(
-                        new SizeI(source.Width, source.Height), IntPtr.Zero,
-                        (uint)(source.Width * 4), props);
-                    Upload(gpu, source);
-                    trailBitmaps[source] = gpu;
+                    DesktopLayer layer = desktopLayers[i];
+                    sortedLayerIndices.Add(i);
+                    if (layer.ItemBitmap != null) EnsureItemBitmap(layer.ItemBitmap);
+                    else if (layer.RawBitmap != null) EnsureTrailBitmap(layer.RawBitmap);
+                }
+                // Stable insertion sort by Depth so same-depth items keep their submission order.
+                for (int i = 1; i < sortedLayerIndices.Count; i++)
+                {
+                    int idx = sortedLayerIndices[i];
+                    int depth = desktopLayers[idx].Depth;
+                    int j = i - 1;
+                    while (j >= 0 && desktopLayers[sortedLayerIndices[j]].Depth > depth)
+                    {
+                        sortedLayerIndices[j + 1] = sortedLayerIndices[j];
+                        j--;
+                    }
+                    sortedLayerIndices[j + 1] = idx;
                 }
             }
+
             deadTrailBitmaps.Clear();
             foreach (var pair in trailBitmaps)
                 if (!liveTrailBitmaps.Contains(pair.Key)) deadTrailBitmaps.Add(pair.Key);
@@ -218,6 +243,15 @@ namespace DeskMadeline
             {
                 trailBitmaps[dead].Dispose();
                 trailBitmaps.Remove(dead);
+            }
+
+            deadItemBitmaps.Clear();
+            foreach (var pair in itemBitmaps)
+                if (!liveItemBitmaps.Contains(pair.Key)) deadItemBitmaps.Add(pair.Key);
+            foreach (var dead in deadItemBitmaps)
+            {
+                itemBitmaps[dead].Gpu.Dispose();
+                itemBitmaps.Remove(dead);
             }
 
             d2dContext.BeginDraw();
@@ -240,11 +274,24 @@ namespace DeskMadeline
                 }
             }
             drawnNow = Rectangle.Empty;
+
+            int layerCursor = 0;
+            // Background desktop layers (Depth < 0: tracks, guides, clouds, springs, dream blocks)
+            while (layerCursor < sortedLayerIndices.Count && desktopLayers[sortedLayerIndices[layerCursor]].Depth < 0)
+                DrawDesktopLayer(desktopLayers[sortedLayerIndices[layerCursor++]]);
+
             int foreground = Math.Max(0, Math.Min(trailCount, foregroundStart));
             for (int i = 0; i < foreground; i++)
-            {
                 DrawStamp(trails[i]);
+
+            if (heartPickupForeground)
+            {
+                // During Crystal Heart collect, dim backdrop (Depth 3) sits behind Madeline while
+                // absorb orbs, Heart Poem, and flash (Depth > 3) sit in front.
+                while (layerCursor < sortedLayerIndices.Count && desktopLayers[sortedLayerIndices[layerCursor]].Depth <= 3)
+                    DrawDesktopLayer(desktopLayers[sortedLayerIndices[layerCursor++]]);
             }
+
             // Only the part of the canvas anything was drawn on: the rest is transparent, and
             // drawing transparent pixels over the target leaves it exactly as it was. Whole
             // source pixels onto whole scale-sized blocks, so the sampling is the same as for
@@ -263,6 +310,11 @@ namespace DeskMadeline
                 Touch(destination);
             }
             for (int i = foreground; i < trailCount; i++) DrawStamp(trails[i]);
+
+            // Remaining foreground desktop layers (items, Badeline chasers, Heart Poem, expressions)
+            while (layerCursor < sortedLayerIndices.Count)
+                DrawDesktopLayer(desktopLayers[sortedLayerIndices[layerCursor++]]);
+
             d2dContext.EndDraw().CheckError();
             Rectangle dirty = Union(drawnBefore[0], drawnNow);
             dirty.Intersect(new Rectangle(0, 0, targetWidth, targetHeight));
@@ -285,6 +337,89 @@ namespace DeskMadeline
                 PetWindow.Log("Direct3D 11 + DirectComposition active; source=" +
                     sourceWidth + "x" + sourceHeight + " desktopTarget=" +
                     targetWidth + "x" + targetHeight + " scale=" + scale);
+            }
+
+            void EnsureTrailBitmap(Bitmap source)
+            {
+                if (source == null) return;
+                liveTrailBitmaps.Add(source);
+                if (trailBitmaps.ContainsKey(source)) return;
+                var props = new BitmapProperties1(
+                    new Vortice.DCommon.PixelFormat(Format.B8G8R8A8_UNorm, Vortice.DCommon.AlphaMode.Premultiplied),
+                    96, 96, BitmapOptions.None);
+                var gpu = d2dContext.CreateBitmap(
+                    new SizeI(source.Width, source.Height), IntPtr.Zero,
+                    (uint)(source.Width * 4), props);
+                Upload(gpu, source);
+                trailBitmaps[source] = gpu;
+            }
+
+            void EnsureItemBitmap(ItemBitmap source)
+            {
+                liveItemBitmaps.Add(source);
+                if (itemBitmaps.TryGetValue(source, out CachedItemBitmap cached))
+                {
+                    if (cached.Width == source.Width && cached.Height == source.Height)
+                    {
+                        if (cached.Version != source.Version)
+                        {
+                            cached.Gpu.CopyFromMemory(source.Address, (uint)source.RowBytes).CheckError();
+                            cached.Version = source.Version;
+                            itemBitmaps[source] = cached;
+                        }
+                        return;
+                    }
+                    cached.Gpu.Dispose();
+                }
+                var props = new BitmapProperties1(
+                    new Vortice.DCommon.PixelFormat(Format.B8G8R8A8_UNorm, Vortice.DCommon.AlphaMode.Premultiplied),
+                    96, 96, BitmapOptions.None);
+                var gpu = d2dContext.CreateBitmap(
+                    new SizeI(source.Width, source.Height), source.Address,
+                    (uint)source.RowBytes, props);
+                itemBitmaps[source] = new CachedItemBitmap
+                {
+                    Gpu = gpu,
+                    Version = source.Version,
+                    Width = source.Width,
+                    Height = source.Height,
+                };
+            }
+
+            void DrawDesktopLayer(DesktopLayer layer)
+            {
+                if (layer.Opacity <= 0f || layer.DestPhysical.Width <= 0f || layer.DestPhysical.Height <= 0f) return;
+                var target = new Vortice.RawRectF(
+                    layer.DestPhysical.Left - virtualDesktop.Left,
+                    layer.DestPhysical.Top - virtualDesktop.Top,
+                    layer.DestPhysical.Right - virtualDesktop.Left,
+                    layer.DestPhysical.Bottom - virtualDesktop.Top);
+                var mode = layer.SmoothScale
+                    ? Vortice.Direct2D1.InterpolationMode.Linear
+                    : Vortice.Direct2D1.InterpolationMode.NearestNeighbor;
+
+                if (layer.ItemBitmap != null)
+                {
+                    if (!itemBitmaps.TryGetValue(layer.ItemBitmap, out CachedItemBitmap cached)) return;
+                    Rectangle src = layer.SourceArea;
+                    if (src.IsEmpty) return;
+                    var srcRect = new Vortice.RawRectF(src.Left, src.Top, src.Right, src.Bottom);
+                    d2dContext.DrawBitmap(cached.Gpu, target, layer.Opacity, mode, srcRect, null);
+                    Touch(target);
+                }
+                else if (layer.RawBitmap != null)
+                {
+                    if (!trailBitmaps.TryGetValue(layer.RawBitmap, out var gpu)) return;
+                    d2dContext.DrawBitmap(gpu, target, layer.Opacity, mode, null, null);
+                    Touch(target);
+                }
+                else if (layer.FillColor.A > 0)
+                {
+                    float a = (layer.FillColor.A / 255f) * layer.Opacity;
+                    solidBrush.Color = new Color4(layer.FillColor.R / 255f, layer.FillColor.G / 255f, layer.FillColor.B / 255f, a);
+                    d2dContext.FillRectangle(target, solidBrush);
+                    Touch(target);
+                }
             }
 
             void DrawStamp(TrailStamp trail)
@@ -331,7 +466,6 @@ namespace DeskMadeline
             {
                 bitmap.UnlockBits(data);
             }
-
         }
 
         void DisposeSwapChain()
@@ -340,6 +474,8 @@ namespace DeskMadeline
             sourceBitmap?.Dispose(); sourceBitmap = null;
             foreach (var trail in trailBitmaps.Values) trail.Dispose();
             trailBitmaps.Clear();
+            foreach (var item in itemBitmaps.Values) item.Gpu.Dispose();
+            itemBitmaps.Clear();
             targetBitmap?.Dispose(); targetBitmap = null;
             swapChain?.Dispose(); swapChain = null;
         }
@@ -350,6 +486,7 @@ namespace DeskMadeline
             if (compositionTarget != null) compositionTarget.SetRoot(null);
             compositionDevice?.Commit();
             DisposeSwapChain();
+            solidBrush?.Dispose();
             compositionVisual?.Dispose();
             compositionTarget?.Dispose();
             compositionDevice?.Dispose();

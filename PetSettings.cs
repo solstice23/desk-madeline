@@ -2,6 +2,9 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace DeskMadeline
 {
@@ -13,6 +16,10 @@ namespace DeskMadeline
         public bool PadInputEnabled = true;
         public bool InputWhenUnfocused;
         public bool IdleAutonomy;
+        public bool ShowExpressions = true;
+        public int BadelineCount;
+        /// <summary>Controller rumble strength: 0 off, 1 half, 2 on.</summary>
+        public int RumbleMode = 2;
         public bool AlwaysOnTop = true;
         public bool ParticlesEnabled = true;
         public bool FreezeFramesEnabled = true;
@@ -61,6 +68,13 @@ namespace DeskMadeline
         /// <summary>Where Celeste is, once it has been found or chosen. Empty means look again.</summary>
         public string CelestePath = "";
 
+        static readonly JsonSerializerOptions ItemJsonOptions = new JsonSerializerOptions
+        {
+            PropertyNameCaseInsensitive = true,
+            WriteIndented = true,
+            Converters = { new JsonStringEnumConverter() },
+        };
+
         readonly string path;
 
         PetSettings(string path) { this.path = path; }
@@ -85,6 +99,11 @@ namespace DeskMadeline
                 ReadBool(values, "PadInputEnabled", ref result.PadInputEnabled);
                 ReadBool(values, "InputWhenUnfocused", ref result.InputWhenUnfocused);
                 ReadBool(values, "IdleAutonomy", ref result.IdleAutonomy);
+                ReadBool(values, "ShowExpressions", ref result.ShowExpressions);
+                if (values.TryGetValue("BadelineCount", out string badeline) && int.TryParse(badeline, out int badelineValue))
+                    result.BadelineCount = Math.Max(0, Math.Min(DesktopBadeline.MaxCount, badelineValue));
+                if (values.TryGetValue("RumbleMode", out string rumble) && int.TryParse(rumble, out int rumbleValue))
+                    result.RumbleMode = Math.Max(0, Math.Min(2, rumbleValue));
                 ReadBool(values, "AlwaysOnTop", ref result.AlwaysOnTop);
                 ReadBool(values, "ParticlesEnabled", ref result.ParticlesEnabled);
                 ReadBool(values, "FreezeFramesEnabled", ref result.FreezeFramesEnabled);
@@ -172,6 +191,9 @@ namespace DeskMadeline
                     "PadInputEnabled=" + PadInputEnabled,
                     "InputWhenUnfocused=" + InputWhenUnfocused,
                     "IdleAutonomy=" + IdleAutonomy,
+                    "ShowExpressions=" + ShowExpressions,
+                    "BadelineCount=" + Math.Max(0, Math.Min(DesktopBadeline.MaxCount, BadelineCount)),
+                    "RumbleMode=" + Math.Max(0, Math.Min(2, RumbleMode)),
                     "AlwaysOnTop=" + AlwaysOnTop,
                     "ParticlesEnabled=" + ParticlesEnabled,
                     "FreezeFramesEnabled=" + FreezeFramesEnabled,
@@ -206,6 +228,40 @@ namespace DeskMadeline
                     "SfxRuntimeAsked=" + SfxRuntimeAsked,
                     "CelestePath=" + (CelestePath ?? "")
                 });
+            }
+            catch { }
+        }
+
+        public static List<DesktopItemPlacement> LoadDesktopItems(string path)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(path) || !File.Exists(path))
+                    return new List<DesktopItemPlacement>();
+                var list = JsonSerializer.Deserialize<List<DesktopItemPlacement>>(
+                    File.ReadAllText(path), ItemJsonOptions);
+                return list == null
+                    ? new List<DesktopItemPlacement>()
+                    : list.Where(item => item.IsValid).ToList();
+            }
+            catch
+            {
+                return new List<DesktopItemPlacement>();
+            }
+        }
+
+        public static void SaveDesktopItems(string path, IEnumerable<DesktopItemPlacement> items)
+        {
+            if (string.IsNullOrEmpty(path)) return;
+            try
+            {
+                string dir = Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                var valid = (items ?? Enumerable.Empty<DesktopItemPlacement>())
+                    .Where(item => item.IsValid).ToList();
+                string tmp = path + ".tmp";
+                File.WriteAllText(tmp, JsonSerializer.Serialize(valid, ItemJsonOptions));
+                File.Move(tmp, path, overwrite: true);
             }
             catch { }
         }

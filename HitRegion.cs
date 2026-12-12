@@ -51,6 +51,44 @@ namespace DeskMadeline
 
             byte[] opaque = ReadAlpha(source, area);
             if (opaque == null) return;
+            ApplyMask(window, opaque, area.Width, area.Height, scale, ref mask);
+        }
+
+        /// <summary>
+        /// Shapes <paramref name="window"/> directly from a pinned <see cref="ItemBitmap"/>,
+        /// skipping pixel scans when the bitmap version, source slice, and scale are unchanged.
+        /// </summary>
+        public static void Apply(IntPtr window, ItemBitmap source, Rectangle area, int scale,
+            byte minAlpha, ref byte[] mask, ref ItemBitmap lastSource, ref int lastVersion,
+            ref Rectangle lastArea, ref int lastScale)
+        {
+            if (window == IntPtr.Zero || source == null || area.Width <= 0 || area.Height <= 0)
+                return;
+            area = Rectangle.Intersect(area, new Rectangle(0, 0, source.Width, source.Height));
+            if (area.Width <= 0 || area.Height <= 0) return;
+            if (ReferenceEquals(source, lastSource) && source.Version == lastVersion &&
+                area == lastArea && scale == lastScale)
+                return;
+
+            byte[] opaque = ReadAlpha(source, area, minAlpha);
+            lastSource = source;
+            lastVersion = source.Version;
+            lastArea = area;
+            lastScale = scale;
+            ApplyMask(window, opaque, area.Width, area.Height, scale, ref mask);
+        }
+
+        /// <summary>Clears any custom region so the full window rectangle receives hit-testing.</summary>
+        public static void Clear(IntPtr window, ref byte[] mask)
+        {
+            if (window == IntPtr.Zero) return;
+            if (mask == null) return;
+            mask = null;
+            Win32.SetWindowRgn(window, IntPtr.Zero, false);
+        }
+
+        static void ApplyMask(IntPtr window, byte[] opaque, int width, int height, int scale, ref byte[] mask)
+        {
             if (mask != null && mask.Length == opaque.Length)
             {
                 bool same = true;
@@ -59,10 +97,25 @@ namespace DeskMadeline
             }
             mask = opaque;
 
-            IntPtr region = Build(opaque, area.Width, area.Height, scale);
+            IntPtr region = Build(opaque, width, height, scale);
             if (region == IntPtr.Zero) return;
             // The window takes the region over; a zero return means it did not, so free it.
             if (Win32.SetWindowRgn(window, region, false) == 0) Win32.DeleteObject(region);
+        }
+
+        static byte[] ReadAlpha(ItemBitmap source, Rectangle area, byte minAlpha)
+        {
+            ReadOnlySpan<byte> pixels = source.Pixels;
+            int stride = source.RowBytes;
+            var opaque = new byte[area.Width * area.Height];
+            for (int y = 0; y < area.Height; y++)
+            {
+                int row = (area.Y + y) * stride + area.X * 4;
+                int dst = y * area.Width;
+                for (int x = 0; x < area.Width; x++)
+                    opaque[dst + x] = pixels[row + x * 4 + 3] >= minAlpha ? (byte)1 : (byte)0;
+            }
+            return opaque;
         }
 
         /// <summary>One byte per pixel: whether anything was drawn there.</summary>

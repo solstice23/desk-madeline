@@ -1,8 +1,10 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
+using System.Runtime.InteropServices;
 
 namespace DeskMadeline
 {
@@ -69,45 +71,50 @@ namespace DeskMadeline
         /// <summary>Decode one page. These are large, so read what is needed and let it go.</summary>
         internal static Bitmap DecodePage(string dataPath)
         {
-            using var stream = File.OpenRead(dataPath);
-            using var reader = new BinaryReader(stream);
-            int width = reader.ReadInt32();
-            int height = reader.ReadInt32();
-            bool hasAlpha = reader.ReadByte() == 1;
+            ReadOnlySpan<byte> data = File.ReadAllBytes(dataPath);
+            if (data.Length < 9) throw new InvalidDataException("Incomplete atlas page header.");
+            int width = BinaryPrimitives.ReadInt32LittleEndian(data);
+            int height = BinaryPrimitives.ReadInt32LittleEndian(data.Slice(4));
+            if (width <= 0 || height <= 0 || (long)width * height > int.MaxValue / 4)
+                throw new InvalidDataException("Invalid atlas page dimensions.");
 
             byte[] pixels = new byte[width * height * 4];
-            byte[] run = new byte[4];
-            int at = 0;
-            while (at < pixels.Length)
-            {
-                int length = reader.ReadByte();
-                byte alpha = hasAlpha ? reader.ReadByte() : (byte)255;
-                if (alpha > 0)
-                {
-                    // B, G, R in the file, and B, G, R, A in a GDI+ 32bpp bitmap.
-                    reader.Read(run, 0, 3);
-                    run[3] = alpha;
-                    for (int i = 0; i < length && at < pixels.Length; i++, at += 4)
-                        Buffer.BlockCopy(run, 0, pixels, at, 4);
-                }
-                else
-                {
-                    // A transparent run stores no colour at all.
-                    at += Math.Min(length * 4, pixels.Length - at);
-                }
-            }
-
+            DecodeRuns(data.Slice(9), data[8] == 1, MemoryMarshal.Cast<byte, uint>(pixels.AsSpan()));
             var bitmap = new Bitmap(width, height, PixelFormat.Format32bppPArgb);
             BitmapData locked = bitmap.LockBits(new Rectangle(0, 0, width, height),
                 ImageLockMode.WriteOnly, PixelFormat.Format32bppPArgb);
             try
             {
                 for (int row = 0; row < height; row++)
-                    System.Runtime.InteropServices.Marshal.Copy(pixels, row * width * 4,
+                    Marshal.Copy(pixels, row * width * 4,
                         locked.Scan0 + row * locked.Stride, width * 4);
             }
             finally { bitmap.UnlockBits(locked); }
             return bitmap;
+        }
+
+        static void DecodeRuns(ReadOnlySpan<byte> data, bool hasAlpha, Span<uint> pixels)
+        {
+            int source = 0, target = 0;
+            while (target < pixels.Length)
+            {
+                if (data.Length - source < (hasAlpha ? 2 : 1))
+                    throw new InvalidDataException("Incomplete atlas pixel run.");
+                int length = data[source++];
+                if (length == 0) throw new InvalidDataException("Empty atlas pixel run.");
+                uint alpha = hasAlpha ? data[source++] : 255u;
+                uint bgra = 0;
+                if (alpha != 0)
+                {
+                    if (data.Length - source < 3) throw new InvalidDataException("Incomplete atlas pixel colour.");
+                    // The file stores premultiplied BGR. Fully transparent runs omit it.
+                    bgra = data[source] | (uint)data[source + 1] << 8 | (uint)data[source + 2] << 16 | alpha << 24;
+                    source += 3;
+                }
+                int count = Math.Min(length, pixels.Length - target);
+                pixels.Slice(target, count).Fill(bgra);
+                target += count;
+            }
         }
 
         /// <summary>Cut a sprite out of its page and give it its untrimmed frame back.</summary>

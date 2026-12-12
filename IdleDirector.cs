@@ -139,6 +139,10 @@ namespace DeskMadeline
         float legHopX = float.NaN;
         float legDashX = float.NaN;
         bool legDreamDive;
+        List<Move> legTech;     // a rehearsed tech plan the stroll is performing right now
+        int legTechAt;
+        MoveRun legTechRun;
+        bool legCornerboost;    // this leg may cornerboost a low window in its way
         IntPtr climbCandidateWindow;
         IntPtr lastClimbedWindow;
         float lastClimbedUntil;
@@ -162,13 +166,16 @@ namespace DeskMadeline
             legHopX = rng.NextDouble() < .25
                 ? ctx.Player.Pos.X + span * (.3f + (float)rng.NextDouble() * .4f)
                 : float.NaN;
-            legDashX = !ctx.WindowsAreKevin && Math.Abs(span) > 140f && rng.NextDouble() < .35
+            legDashX = !ctx.WindowsAreKevin && Math.Abs(span) > 140f && rng.NextDouble() < .45
                 ? ctx.Player.Pos.X + span * (.2f + (float)rng.NextDouble() * .3f)
                 : float.NaN;
             legLedgeJump = rng.NextDouble() < .7;
             // In dream country, some legs would rather dive through a window than walk
             // around it; the roll is cheap and the ghost audits the dive later.
             legDreamDive = rng.NextDouble() < .4 && !ctx.WindowsAreKevin;
+            legCornerboost = !ctx.WindowsAreKevin && !ctx.WindowsReactToDash && rng.NextDouble() < .5;
+            legTech = null;
+            legTechAt = 0;
         }
 
         internal void ForceLegDashForCheck(float x) => legDashX = x;
@@ -197,6 +204,92 @@ namespace DeskMadeline
                     Math.Abs(puffer.Pos.Y - p.Pos.Y) < 32f) return false;
             }
             return true;
+        }
+
+        bool TryStartLegTech(in IdleContext ctx, int dir, RectangleF room)
+        {
+            Player p = ctx.Player;
+            float rem = Math.Abs(target.X - p.Pos.X);
+            if (rem < 110f) return false;
+            Move move;
+            if (rem > 220f)
+            {
+                move = rng.Next(5) switch
+                {
+                    0 or 1 => IdleMoves.Of(MoveKind.Ultra, dir: dir, x: target.X),
+                    2 => IdleMoves.Of(MoveKind.Hyper, dir: dir, at: 6),
+                    3 => IdleMoves.Of(MoveKind.Wavedash, dir: dir),
+                    _ => IdleMoves.Of(MoveKind.Super, dir: dir, at: 6),
+                };
+            }
+            else
+            {
+                move = rng.Next(3) switch
+                {
+                    0 => IdleMoves.Of(MoveKind.Hyper, dir: dir, at: 6),
+                    1 => IdleMoves.Of(MoveKind.Wavedash, dir: dir),
+                    _ => IdleMoves.Of(MoveKind.Super, dir: dir, at: 6),
+                };
+            }
+            // Keep clear of puffers along the whole run if chaining Ultras.
+            if (move.Kind == MoveKind.Ultra)
+            {
+                float l = Math.Min(p.Pos.X, target.X) - 16f;
+                float r = Math.Max(p.Pos.X, target.X) + 16f;
+                foreach (Puffer puffer in ctx.Puffers)
+                    if (!puffer.Removed && puffer.Pos.X > l && puffer.Pos.X < r &&
+                        Math.Abs(puffer.Pos.Y - p.Pos.Y) < 40f)
+                        return false;
+            }
+            var plan = new List<Move> { move };
+            bool ok = IdleMoves.Rehearse(p, plan,
+                g => !g.IsDead && g.onGround &&
+                    g.Pos.X > room.Left + 8f && g.Pos.X < room.Right - 8f &&
+                    Math.Abs(g.Pos.Y - p.Pos.Y) <= 12f,
+                260, out _, out _, out _);
+            if (!ok) return false;
+            legTech = plan;
+            legTechAt = 0;
+            legTechRun = new MoveRun();
+            return true;
+        }
+
+        bool TryStartLegCornerboost(in IdleContext ctx, int dir, RectangleF room)
+        {
+            Player p = ctx.Player;
+            float edge = p.Pos.X + dir * Player.HitHalfWidth;
+            foreach (Solid s in ctx.Solids)
+            {
+                if (s.Dream || s.R - s.L < 24f) continue;
+                float h = p.Pos.Y - s.T;
+                if (h < 8f || h > 34f || s.B < p.Pos.Y - 2f) continue;
+                float face = dir > 0 ? s.L : s.R;
+                float dist = (face - edge) * dir;
+                float ideal = 2.6f * h + 14f;
+                if (dist < 24f || Math.Abs(dist - ideal) > 8f) continue;
+                // Don't CB into a puffer.
+                bool pufferNear = false;
+                foreach (Puffer puffer in ctx.Puffers)
+                    if (!puffer.Removed && Math.Abs(puffer.Pos.X - face) < 80f &&
+                        Math.Abs(puffer.Pos.Y - s.T) < 48f)
+                    { pufferNear = true; break; }
+                if (pufferNear) continue;
+
+                var plan = new List<Move>
+                {
+                    IdleMoves.Of(MoveKind.Cornerboost, dir: dir, x: s.T, at: 1, hold: 12),
+                };
+                bool ok = IdleMoves.Rehearse(p, plan,
+                    g => !g.IsDead && g.onGround && Math.Abs(g.Pos.Y - s.T) <= 3f &&
+                        g.Pos.X > room.Left + 8f && g.Pos.X < room.Right - 8f,
+                    160, out _, out _, out _);
+                if (!ok) continue;
+                legTech = plan;
+                legTechAt = 0;
+                legTechRun = new MoveRun();
+                return true;
+            }
+            return false;
         }
         bool wasDead;
         readonly Random rng;
@@ -516,6 +609,8 @@ namespace DeskMadeline
             wallSide = 0;
             legHopX = float.NaN;
             legDashX = float.NaN;
+            legTech = null;
+            legCornerboost = false;
             legLedgeJump = false;
             walledLegs = 0;
             trappedLeg = false;
@@ -808,6 +903,26 @@ namespace DeskMadeline
             }
             if (Current == Activity.Wander && !legElevated)
             {
+                if (legTech != null)
+                {
+                    if (ctx.WindowsAreKevin || ctx.WindowsReactToDash)
+                    {
+                        legTech = null;
+                    }
+                    else
+                    {
+                        Move m = legTech[legTechAt];
+                        input = IdleMoves.Frame(ctx.Player, m, ref legTechRun);
+                        if (IdleMoves.Done(ctx.Player, m, legTechRun))
+                        {
+                            legTechAt++;
+                            legTechRun = new MoveRun();
+                            if (legTechAt >= legTech.Count) legTech = null;
+                        }
+                        Drain(dt, moving: true);
+                        return;
+                    }
+                }
                 int dir = target.X > ctx.Player.Pos.X ? 1 : -1;
                 // A leg that leaves this monitor has the seam wall in its way -- the gap
                 // between displays is built as a solid column -- and that one she scales,
@@ -842,6 +957,18 @@ namespace DeskMadeline
                     }
                     phase = Phase.Do; phaseTime = 0f; return;
                 }
+                // Low window corner ahead on a stroll: if she rolled cornerboost spice and
+                // stands at the extended-super run-up, rehearse a CB over the lip.
+                if (legCornerboost && !crossing && ctx.Player.onGround &&
+                    !ctx.WindowsAreKevin && !ctx.WindowsReactToDash &&
+                    TryStartLegCornerboost(ctx, dir, room))
+                {
+                    legCornerboost = false;
+                    Move m = legTech[0];
+                    input = IdleMoves.Frame(ctx.Player, m, ref legTechRun);
+                    Drain(dt, moving: true);
+                    return;
+                }
                 // Now and then a leg has a skip in it, for no reason a pet needs.
                 if (!float.IsNaN(legHopX) && Math.Abs(ctx.Player.Pos.X - legHopX) < 4f &&
                     ctx.Player.onGround && jumpHoldFrames == 0)
@@ -854,21 +981,37 @@ namespace DeskMadeline
                         : float.NaN;
                 }
                 // In dream country a window is not a wall but a doorway: now and then
-                // a leg dives straight through the block instead of climbing over it.
-                // A ghost takes the dive first -- an exit into another solid is death.
+                // a leg dives straight through the block instead of climbing over it,
+                // optionally chaining a dream hyper on exit. A ghost audits the dive first.
                 if (legDreamDive && ctx.Player.onGround && !ctx.WindowsAreKevin &&
                     !ctx.WindowsReactToDash && Math.Abs(ctx.Player.Speed.X) > 60f &&
                     DreamFaceAhead(ctx, ctx.Player, dir) &&
                     DreamDiveSurvives(ctx, dir))
                 {
                     legDreamDive = false;
+                    var dreamPlan = new List<Move>
+                    {
+                        IdleMoves.Of(MoveKind.DreamHyper, dir: dir, grab: rng.Next(2) == 0),
+                    };
+                    if (IdleMoves.Rehearse(ctx.Player, dreamPlan,
+                        g => !g.IsDead && g.onGround && g.Pos.X > room.Left + 8f && g.Pos.X < room.Right - 8f,
+                        200, out _, out _, out _))
+                    {
+                        PetWindow.Log("idle: dream hyper");
+                        legTech = dreamPlan;
+                        legTechAt = 0;
+                        legTechRun = new MoveRun();
+                        input = IdleMoves.Frame(ctx.Player, legTech[0], ref legTechRun);
+                        Drain(dt, moving: true);
+                        return;
+                    }
                     PetWindow.Log("idle: dream dive");
                     ctx.Player.BufferDash();
                     input.DashPressed = true;
                     input.AimX = dir;
                 }
-                // And a long one may have a dash, on ground checked clear first --
-                // and half the dashes get their jump six frames later, which is a super.
+                // And a long one may have a dash or full Celeste tech (Ultra chain, Hyper,
+                // Wavedash, Super) on ground checked clear and ghost-rehearsed first.
                 if (!float.IsNaN(legDashX) && !ctx.WindowsAreKevin &&
                     !ctx.WindowsReactToDash && ctx.Player.onGround &&
                     Math.Abs(ctx.Player.Speed.X) > 60f &&
@@ -877,6 +1020,13 @@ namespace DeskMadeline
                     legDashX = float.NaN;
                     if (DashPathClear(ctx, dir))
                     {
+                        if (TryStartLegTech(ctx, dir, room))
+                        {
+                            Move m = legTech[0];
+                            input = IdleMoves.Frame(ctx.Player, m, ref legTechRun);
+                            Drain(dt, moving: true);
+                            return;
+                        }
                         ctx.Player.BufferDash();
                         if (rng.Next(2) == 0) superHopIn = 6;
                     }
@@ -2122,6 +2272,9 @@ namespace DeskMadeline
             wallSide = 0;
             legHopX = float.NaN;
             legDashX = float.NaN;
+            legTech = null;
+            legTechAt = 0;
+            legCornerboost = false;
             legLedgeJump = true;
             walledLegs = 0;
             trappedLeg = false;
